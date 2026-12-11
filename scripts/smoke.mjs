@@ -1,0 +1,181 @@
+// Exercise the installed OpenCode server and its tool schemas without a hosted model.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const root = fs.mkdtempSync(path.resolve(".smoke-"));
+const password = crypto.randomUUID();
+const prompts = [];
+const reports = [];
+const model = http.createServer(async (request, response) => {
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  const { messages, tools } = JSON.parse(Buffer.concat(chunks).toString());
+  const received = (text) => messages.some((m) => m.role === "user" && typeof m.content === "string" && m.content.includes(text));
+  const worker = received("You are @audit (role: worker");
+  const verifier = received("You are @verifier (role: verifier");
+  const results = messages.filter((m) => m.role === "tool");
+  const previous = results.at(-1)?.content;
+  if (previous) reports.push(previous);
+  prompts.push({ worker, verifier, tools: tools?.map((t) => t.function.name) });
+  const calls = [];
+  if (worker) {
+    calls.push(["read_board", {}], ["post_message", { body: "[done] Offline inspection complete." }]);
+    if (received("SWARM BOARD WAKE-UP")) calls.push(["post_message", { body: "[done] Rechecked." }], ["swarm_wait", {}]);
+  } else if (verifier) {
+    calls.push(
+      ["write", { path: "verifier.txt", content: "must be blocked" }],
+      ["read_board", {}],
+      ["post_message", { body: "PASS checked the report." }],
+    );
+  } else if (received("You are @lead (role: worker")) {
+    calls.push(
+      ["swarm", { action: "add", name: "helper", brief: "Check the board" }],
+      ["post_message", { body: "[done] Delegated inspection." }],
+    );
+  } else if (received("You are @helper (role: worker")) {
+    calls.push(["post_message", { body: "[done] Helper inspected the board." }]);
+  } else {
+    calls.push(
+      ["swarm", { action: "title", title: "Offline", auto_verifier: false }],
+      ["swarm", { action: "add", name: "audit", brief: "Inspect" }],
+      ["swarm", { action: "add", name: "lead", allow_helpers: true, brief: "Ask for help" }],
+    );
+    if (received("Request a second inspection.")) calls.push(
+      ["swarm", { action: "title", title: "Second inspection", auto_verifier: true, panel: true }],
+      ["swarm", { action: "models" }],
+      ["swarm", { action: "model", name: "audit", model: "fixture/missing" }],
+      ["swarm", { action: "model", name: "audit", model: "fixture/review" }],
+      ["post_message", { body: "@audit please recheck" }],
+    );
+    if (received("Finish the fixture.")) calls.push(["swarm", { action: "complete", cleanup: false }]);
+  }
+  const next = calls[results.length];
+  const delta = next ? { tool_calls: [{
+    index: 0, id: `call_${prompts.length}`, type: "function",
+    function: { name: next[0], arguments: JSON.stringify(next[1]) },
+  }] } : { content: "Finished." };
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  const send = (delta, finish_reason) => response.write(`data: ${JSON.stringify({
+    id: "offline", model: "fixture", created: 1, object: "chat.completion.chunk",
+    choices: [{ index: 0, delta, finish_reason }],
+  })}\n\n`);
+  send({ role: "assistant", ...delta }, null);
+  send({}, next ? "tool_calls" : "stop");
+  response.end("data: [DONE]\n\n");
+});
+model.listen(0, "127.0.0.1");
+await once(model, "listening");
+const config = path.join(root, "config", "opencode");
+fs.mkdirSync(config, { recursive: true });
+fs.writeFileSync(path.join(config, "opencode.json"), JSON.stringify({
+  plugins: [{ package: path.resolve(import.meta.dirname, ".."), options: { panel: false } }],
+  providers: {
+    fixture: {
+      name: "Fixture", env: ["FIXTURE_KEY"], package: "@opencode/ai/providers/openai-compatible",
+      settings: { baseURL: `http://127.0.0.1:${model.address().port}/v1` },
+      models: {
+        fixture: { capabilities: { tools: true }, limit: { context: 128000, output: 4096 } },
+        review: { capabilities: { tools: true }, limit: { context: 128000, output: 4096 } },
+      },
+    },
+  },
+  model: "fixture/fixture",
+}));
+fs.mkdirSync(path.join(root, "project"));
+const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], {
+  cwd: path.join(root, "project"),
+  env: {
+    PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
+    XDG_STATE_HOME: `${root}/state`, XDG_DATA_HOME: `${root}/data`, T3_SWARM_ROOT: `${root}/boards`,
+    OPENCODE_PASSWORD: password, FIXTURE_KEY: "offline",
+  },
+});
+let logs = "";
+server.stderr.on("data", (chunk) => { logs += chunk; });
+const timeout = setTimeout(() => server.kill(), 25000);
+try {
+  const [chunk] = await once(server.stdout, "data");
+  const base = String(chunk).match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+  assert.ok(base, "OpenCode did not report a local port.");
+  async function api(route, body, method = body ? "POST" : "GET") {
+    const res = await fetch(`${base}/api/${route}`, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`,
+      },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    assert.ok(res.ok, `${route}: ${text}`);
+    return text && JSON.parse(text).data;
+  }
+  const parent = await api("session", { title: "Offline swarm test", model: { providerID: "fixture", id: "fixture" } });
+  const until = async (check) => {
+    for (let i = 0; i < 100; i++) {
+      const result = await check();
+      if (result) return result;
+      await delay(80);
+    }
+    assert.fail(`Timed out: ${check}`);
+  };
+  await until(async () => (await api("command")).some((c) => c.name === "swarm"));
+  await api(`session/${parent.id}/command`, { name: "swarm", text: "Run the offline fixture." });
+  await until(() => reports.some((r) => r.includes('"viewer": "audit"')));
+  const board = path.join(root, "boards");
+  const swarmId = JSON.parse(fs.readFileSync(path.join(board, "threads.json")))[parent.id].swarmId;
+  const state = () => JSON.parse(fs.readFileSync(path.join(board, swarmId, "state.json")));
+  await until(() => state().roster.audit?.trackStatus === "done" && state().roster.audit.state === "waiting");
+  const worker = await api(`session/${state().roster.audit.threadId}`);
+  assert.equal(worker.parentID, parent.id);
+  assert.equal(worker.agent, "general");
+  assert.ok(prompts.some((p) => p.worker && p.tools.includes("swarm_wait")));
+  assert.equal(state().roster.audit.steps, 2);
+  await until(() => state().roster.helper?.state === "waiting" && state().roster.lead.state === "waiting");
+  const lead = await api(`session/${state().roster.lead.threadId}`);
+  const helper = await api(`session/${state().roster.helper.threadId}`);
+  assert.equal(lead.agent, "swarm-lead");
+  assert.equal(lead.parentID, parent.id);
+  assert.equal(helper.parentID, lead.id);
+  await api(`session/${helper.id}`, undefined, "DELETE");
+  await until(() => state().roster.helper.state === "killed");
+  assert.ok(!state().roster.verifier);
+  await api(`session/${parent.id}/command`, { name: "swarm", text: "Request a second inspection." });
+  await until(() => state().roster.verifier?.state === "waiting");
+  const verifier = await api(`session/${state().roster.verifier.threadId}`);
+  assert.equal(verifier.parentID, parent.id);
+  assert.equal(state().roster.audit.threadId, worker.id);
+  assert.equal((await api(`session/${worker.id}`)).model.id, "review");
+  assert.ok(reports.some((r) => r.includes('"models"') && r.includes('"id": "review"')));
+  assert.ok(reports.some((r) => r.includes("Unavailable chat model or variant: fixture/missing")));
+  assert.ok(reports.some((r) => r.includes("@verifier (verifier) is read-only")));
+  assert.equal(fs.existsSync(path.join(root, "project", "verifier.txt")), false);
+  const panelPort = path.join(board, swarmId, "panel.port");
+  const port = Number(fs.readFileSync(panelPort, "utf8"));
+  const panel = await (await fetch(`http://127.0.0.1:${port}/api/swarm`)).json();
+  assert.equal(panel.swarm, swarmId);
+  assert.ok(panel.members.some((m) => m.conversation_id === worker.id));
+  assert.equal(state().roster.audit.steps, 4);
+  assert.ok(prompts.some((p) => p.verifier && !p.tools.includes("subagent")));
+  assert.ok(reports.some((r) => r.includes('"has_fresh_verifier_pass": true')));
+  await api(`session/${parent.id}/command`, { name: "swarm", text: "Finish the fixture." });
+  await until(() => state().status === "completed");
+  await until(() => !fs.existsSync(panelPort));
+  console.log("PASS: /swarm, child identity, helper, deletion, board, idle, model switch, wake, verifier, panel and completion via OpenCode.");
+} catch (error) {
+  console.error(logs.split("\n").filter((line) => /plugin|ERROR|WARN/i.test(line)).slice(-5), prompts.slice(-1), reports.slice(-2));
+  throw error;
+} finally {
+  clearTimeout(timeout);
+  model.close();
+  if (server.exitCode === null && server.signalCode === null) {
+    server.kill();
+    await once(server, "exit");
+  }
+  fs.rmSync(root, { recursive: true, force: true });
+}

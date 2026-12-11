@@ -1,0 +1,18 @@
+{
+  "name": "opencode-t3-swarm",
+  "version": "2.3.0",
+  "private": true,
+  "description": "Native OpenCode V2 subagent swarms with a live coordination board",
+  "type": "module",
+  "license": "MIT",
+  "exports": { ".": "./server.js" },
+  "files": ["server.js", "extension/*.js", "!extension/t3-bridge.js", "scripts/channels.mjs", "scripts/panel.mjs", "assets/swarm_board"],
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "test": "node --test scripts/*.test.mjs extension/*.test.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  }
+}
