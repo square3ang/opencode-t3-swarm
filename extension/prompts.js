@@ -21,6 +21,7 @@ export const COORDINATOR_PROTOCOL = [
   "If `add` rejects on the cap or shard limit, regroup the units; do not retry blindly.",
   "When a plan exists, pass `task_ids` to `add` (one id per shard or multiple ids for one worker). It reports `unassigned_units` and `[coverage]` nudges.",
   "## Finish",
+  "When a decision requires user input, state the question and what is blocked in visible chat before calling `question`. Do not treat silence or dismissal as approval. After the answer, read the board for updates before resuming.",
   "Call `swarm_wait` after spawning workers — never poll. OpenCode also reports idle child sessions; use the board as the source of truth. Worker `[done]` posts start or wake an independent verifier. Account for worktrees and run verification before completion. Merge or commit only when authorized. Once verification passes and all tracks are complete, post `[done] <summary>` and call `swarm{action:\"complete\"}`.",
 ].join("\n");
 

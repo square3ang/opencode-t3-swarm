@@ -19,6 +19,8 @@ export function resolveWakeTargets(state, post) {
   for (const m of Object.values(state.roster)) {
     if (m.name === sender) continue;
     if (m.state === "killed") continue;
+    // Only the leading addressee should act on a monitor escalation.
+    if (sender === "monitor" && post.kind === "nudge" && !post.text.startsWith(`@${m.name} `)) continue;
     // The coordinator opts into broadcasts only by explicitly waiting for any post.
     if (m.role === "coordinator") {
       if (directSet.has("coordinator") || m.wakeMode === "any") targets.push(m);
@@ -50,7 +52,7 @@ export function checkPendingWakePosts(swarmId, member, sinceSeq, mentionsOnly = 
   });
   // Initial briefs already arrive in the child's first prompt.
   return entries.filter((e) => !e.control && e.kind !== "brief" && e.agent !== member.name &&
-    (!mentionsOnly || resolveWakeTargets(state, e).some((m) => m.name === member.name))).slice(0, 50);
+    ((!mentionsOnly && e.kind !== "nudge") || resolveWakeTargets(state, e).some((m) => m.name === member.name))).slice(0, 50);
 }
 
 export function createWakeController({ t3Bridge, bridge = t3Bridge, onCoordinatorWake } = {}) {
@@ -63,7 +65,7 @@ export function createWakeController({ t3Bridge, bridge = t3Bridge, onCoordinato
       return { name: member.name, status: "skipped", reason: "killed" };
     }
 
-    if (member.state === "working") {
+    if (member.state === "working" || member.pendingQuestions?.length) {
       return { name: member.name, status: "busy", threadId: member.threadId };
     }
 

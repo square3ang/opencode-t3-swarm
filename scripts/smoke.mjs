@@ -52,6 +52,9 @@ const model = http.createServer(async (request, response) => {
       ["swarm", { action: "model", name: "audit", model: "fixture/review" }],
       ["post_message", { body: "@audit please recheck" }],
     );
+    if (received("Ask for approval.")) calls.push(["question", { questions: [{
+      header: "Review", question: "Continue?", options: [{ label: "Yes", description: "Continue review" }],
+    }] }]);
     if (received("Finish the fixture.")) calls.push(["swarm", { action: "complete", cleanup: false }]);
   }
   const next = calls[results.length];
@@ -163,6 +166,11 @@ try {
   assert.equal(state().roster.audit.steps, 4);
   assert.ok(prompts.some((p) => p.verifier && !p.tools.includes("subagent")));
   assert.ok(reports.some((r) => r.includes('"has_fresh_verifier_pass": true')));
+  await api(`session/${parent.id}/command`, { name: "swarm", text: "Ask for approval." });
+  const form = await until(async () => (await api(`session/${parent.id}/form`))[0]);
+  assert.equal(state().roster.coordinator.activity, "Awaiting user answer");
+  await api(`session/${parent.id}/form/${form.id}`, undefined, "DELETE");
+  await until(() => state().roster.coordinator.pendingQuestions.length === 0);
   await api(`session/${parent.id}/command`, { name: "swarm", text: "Finish the fixture." });
   await until(() => state().status === "completed");
   await until(() => !fs.existsSync(panelPort));

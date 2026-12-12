@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import plugin from "../server.js";
-import { findMemberByThreadId, getSwarm } from "./store.js";
+import { computeStallReport, findMemberByThreadId, getSwarm } from "./store.js";
+import { startStallMonitor } from "./monitor.js";
+import { createWakeController } from "./wake.js";
 
 async function harness(t) {
   const previous = process.env.T3_SWARM_ROOT;
@@ -70,6 +72,39 @@ async function harness(t) {
   const swarm = (sid, action, args) => run(sid, "swarm", { action, ...args });
   return { ctx, tools, commands, calls, hooks, sessions, events, run, swarm, stop };
 }
+
+test("questions pause nudges without losing mentions; status replies cannot reset the cap", async (t) => {
+  const { hooks, run, swarm, calls } = await harness(t);
+  const { swarm_id: id } = await swarm("root", "title", { title: "Approval", auto_verifier: false });
+  const worker = (await swarm("root", "add", { name: "delivery", brief: "Wait" })).spawned[0].sessionID;
+  const monitor = startStallMonitor({
+    getSwarmId: () => id, intervalMs: 0,
+    wakeController: createWakeController({ bridge: { async sendThread() {} } }),
+  });
+  const tick = () => monitor.runTick(Date.now() + 4 * 3600000);
+  const question = { tool: "question", sessionID: "root", id: "q" };
+  await hooks["execute.before"](question);
+  await run(worker, "post_message", { body: "@coordinator ready for review" });
+  await run(worker, "swarm_wait", { mentions_only: false });
+  assert.equal((await swarm(worker, "status")).awaiting_user, true);
+  assert.equal(computeStallReport(getSwarm(id), 10, Date.now() + 3600000).stalled, false);
+  assert.equal((await tick()).reason, "awaiting_user");
+  await hooks["execute.after"]({ ...question, status: "completed" });
+  await hooks["experimental.idle"]({ sessionID: "root" });
+  assert.equal(calls.at(-1)[1].sessionID, "root");
+  assert.match(calls.at(-1)[1].text, /ready for review/);
+  for (let i = 0; i < 3; i++) {
+    await run("root", "swarm_wait");
+    const alert = await tick();
+    assert.deepEqual(alert.wakes.map(w => w.name), ["coordinator"]);
+    await run(worker, "post_message", { body: "Still waiting" });
+    assert.equal((await run(worker, "swarm_wait", { mentions_only: false })).status, "waiting");
+  }
+  assert.equal((await tick()).reason, "nudge_cap_reached");
+  await run(worker, "post_message", { body: "[done] Delivered" });
+  await run("root", "swarm_wait");
+  assert.equal((await tick()).action, "nudged");
+});
 
 test("OpenCode V2 command, per-session isolation, sharding, child permissions, wakes, verifier and cleanup", async (t) => {
   const { tools, commands, calls, hooks, sessions, run, swarm, events, stop } = await harness(t);

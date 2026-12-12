@@ -83,6 +83,9 @@ export default Plugin.define({
       const verdict = await hooks.tool_call(event, { sessionID: event.sessionID, cwd: ctx.location.directory });
       if (verdict?.block) throw new Error(verdict.reason);
     });
+    await ctx.tool.hook("execute.after", async (event) => {
+      if (event.tool === "question") await hooks.question_end(event, event);
+    });
 
     const controller = new AbortController();
     const types = [

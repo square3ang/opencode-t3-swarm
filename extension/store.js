@@ -525,6 +525,7 @@ export function updateMember(swarmId, name, patch) {
       "lastWakeSeq",
       "activity",
       "activityKind",
+      "pendingQuestions",
       "lastError",
       "pausedQuota",
       "ownedGlobs",
@@ -647,12 +648,13 @@ export function readBoardEntries(swarmId) {
   return readBoardEntriesUnlocked(dir);
 }
 
-export function updateMonitorNudge(swarmId, seq, count) {
+export function updateMonitorNudge(swarmId, seq, count, progressKey) {
   const dir = swarmDirOf(swarmId);
   return withDirLock(dir, () => {
     const state = readStateUnlocked(dir);
     state.lastMonitorNudgeSeq = Number(seq) || 0;
     state.monitorNudgeCount = Number(count) || 0;
+    state.monitorProgressKey = progressKey;
     writeJsonAtomic(path.join(dir, "state.json"), state);
     return state;
   });
@@ -802,7 +804,8 @@ export function computeStallReport(state, minutes = 10, nowMs = Date.now()) {
     }));
 
   const swarmIdleMs = nowMs - Date.parse(state.updatedAt);
-  const allWaitingStalled = working.length === 0 && waiting.length > 0 && swarmIdleMs >= thresholdMs;
+  const allWaitingStalled = !state.roster.coordinator?.pendingQuestions?.length &&
+    working.length === 0 && waiting.length > 0 && swarmIdleMs >= thresholdMs;
 
   return {
     swarmId: state.swarmId,

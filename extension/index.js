@@ -556,6 +556,7 @@ export function createT3SwarmExtension({
               open_workers: progress.openWorkers.map((w) => w.name),
               has_fresh_verifier_pass: progress.hasPass,
               ready_to_complete: progress.allTracksDoneAndPassed,
+              awaiting_user: Boolean(state.roster.coordinator?.pendingQuestions?.length),
               unassigned_units: progress.unassignedUnits,
               stalled: stall.stalled,
               members,
@@ -1080,10 +1081,28 @@ export function createT3SwarmExtension({
         return { block: true, reason: verdict.reason };
       }
       if (member.state === "killed") return;
+      if (member.role === "coordinator" && toolName === "question") {
+        updateMember(swarmId, member.name, {
+          state: "working", pendingQuestions: [...(member.pendingQuestions || []), event.id],
+          activity: "Awaiting user answer", activityKind: "question", stepsDelta: 1,
+        });
+        return;
+      }
+      if (member.pendingQuestions?.length) return;
       const activity = summarizeToolActivity(toolName, input);
       if (activity) {
         recordActivity(swarmId, member.name, { activity, activityKind: "tool", stepsDelta: 1 });
       }
+    });
+
+    host.on("question_end", (event, ctx) => {
+      const { swarmId, member } = resolveContext(ctx);
+      if (!member?.pendingQuestions?.includes(event.id)) return;
+      const pendingQuestions = member.pendingQuestions.filter((id) => id !== event.id);
+      updateMember(swarmId, member.name, {
+        pendingQuestions,
+        ...(!pendingQuestions.length && { activity: "", activityKind: "" }),
+      });
     });
 
     host.on("message_end", async (event, ctx) => {
@@ -1100,8 +1119,8 @@ export function createT3SwarmExtension({
 
     const markIdleIfMember = async (event, ctx) => {
       const { swarmId, state, member } = resolveContext(ctx);
-      if (state && state.status === "running" && member && member.state === "working") {
-        updateMember(swarmId, member.name, { state: "waiting", activity: "" });
+      if (state?.status === "running" && member && (member.state === "working" || member.pendingQuestions?.length)) {
+        updateMember(swarmId, member.name, { state: "waiting", activity: "", activityKind: "", pendingQuestions: [] });
         if (event.resume && member.lastReadSeq < state.nextSeq - 1) {
           const pending = checkPendingWakePosts(swarmId, member, member.lastReadSeq, member.wakeMode !== "any");
           if (pending.length) await wakeController.wakeMember(swarmId, member, pending[0]);

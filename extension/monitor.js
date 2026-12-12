@@ -144,6 +144,9 @@ export function startStallMonitor({
         return { action: "skipped", reason: "not_running" };
       }
 
+      if (state.roster.coordinator?.pendingQuestions?.length) {
+        return { action: "skipped", reason: "awaiting_user" };
+      }
       const entries = readBoardEntries(swarmId);
       const progress = evaluateSwarmProgress(state, entries);
       const nonCoord = progress.members.filter((m) => m.role !== "coordinator");
@@ -157,12 +160,13 @@ export function startStallMonitor({
       }
 
       const latestPost = entries.length > 0 ? entries[entries.length - 1] : null;
-      const latestSeq = Number(latestPost?.seq) || 0;
-      const lastNudgeSeq = Number(state.lastMonitorNudgeSeq) || 0;
-      const nudgeCount = Number(state.monitorNudgeCount) || 0;
-
-      // Stop nudging after 3 alerts without board movement.
-      if (latestSeq <= lastNudgeSeq && nudgeCount >= 3) {
+      // Replies like "still waiting" must not buy another three nudges.
+      const progressKey = JSON.stringify([
+        progress.workers.map((w) => [w.name, w.trackStatus]),
+        progress.unassignedUnits, progress.liveVerifier?.name, progress.hasPass,
+      ]);
+      const nudgeCount = state.monitorProgressKey === progressKey ? state.monitorNudgeCount : 0;
+      if (nudgeCount >= 3) {
         return { action: "skipped", reason: "nudge_cap_reached" };
       }
 
@@ -227,7 +231,7 @@ export function startStallMonitor({
         }
       } else if (progress.openWorkers.length > 0) {
         const summary = progress.openWorkers
-          .map((w) => `@${w.name} (${w.pausedQuota ? "paused_quota" : w.state})`)
+          .map((w) => `${w.name} (${w.pausedQuota ? "paused_quota" : w.state})`)
           .join(", ");
         nudgeMessage = `@coordinator [stall] All members idle >${Math.round(stallTimeoutMs / 1000)}s with open tracks: ${summary}.`;
       } else if (progress.liveVerifier && progress.liveVerifier.state === "waiting" && !progress.hasPass) {
@@ -244,10 +248,9 @@ export function startStallMonitor({
         from: "monitor",
         channel: "main",
         text: nudgeMessage,
-        kind: "status",
+        kind: "nudge",
       });
-      const nextCount = latestSeq <= lastNudgeSeq ? nudgeCount + 1 : 1;
-      updateMonitorNudge(swarmId, nudgePost.seq, nextCount);
+      updateMonitorNudge(swarmId, nudgePost.seq, nudgeCount + 1, progressKey);
       const wakes = await wakeController.notifyAfterPost(swarmId, freshState, nudgePost);
       return { action: "nudged", post: nudgePost, wakes };
     } finally {
