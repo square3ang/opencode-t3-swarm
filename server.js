@@ -78,6 +78,7 @@ export default Plugin.define({
       event.system.push({ type: "text", text });
       delete event.tools.subagent;
     });
+    await ctx.session.hook("prompt", hooks.prompt);
     await ctx.session.hook("experimental.idle", (event) => hooks.agent_end({ resume: true }, event));
     await ctx.tool.hook("execute.before", async (event) => {
       const verdict = await hooks.tool_call(event, { sessionID: event.sessionID, cwd: ctx.location.directory });

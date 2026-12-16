@@ -49,7 +49,7 @@ The first command gives the current session the coordinator protocol. Further go
 | `swarm` | `title`, `plan`, `add`, `status`, `models`, `model`, `channel`, `claim`, `kill`, `panel`, `complete` |
 | `post_message` | Post a `body` to `main` or a topic `channel`. Address `@name`, `@all` or `@#channel`; cite a board entry as `#12`. |
 | `read_board` | Read visible posts, optionally filtered by `channel`, `since`, `tail` or `mentions_only`. Advances the reader's cursor. |
-| `swarm_wait` | Return matching unread posts or mark the session as waiting. End the turn when waiting. OpenCode delivers pending mentions on normal idle if the worker finishes without calling `swarm_wait`. |
+| `swarm_wait` | The coordinator stays in the original user turn for board activity, completion, steering or timeout. If children already stopped, it gets `review_needed` or `ready_to_complete`. Only workers park on `waiting`. A premature coordinator exit gets at most one same-execution reminder per board revision. |
 
 Example coordinator calls, in order:
 

@@ -23,6 +23,7 @@ export const COORDINATOR_PROTOCOL = [
   "## Finish",
   "When a decision requires user input, state the question and what is blocked in visible chat before calling `question`. Do not treat silence or dismissal as approval. After the answer, read the board for updates before resuming.",
   "Call `swarm_wait` after spawning workers — never poll. OpenCode also reports idle child sessions; use the board as the source of truth. Worker `[done]` posts start or wake an independent verifier. Account for worktrees and run verification before completion. Merge or commit only when authorized. Once verification passes and all tracks are complete, post `[done] <summary>` and call `swarm{action:\"complete\"}`.",
+  "Keep the user turn open while children work. Board posts are internal. After successful completion, give the user one final answer in chat with results, checks and remaining limits.",
 ].join("\n");
 
 export function buildMemberOpeningPrompt({

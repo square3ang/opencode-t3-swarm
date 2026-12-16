@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import plugin from "../server.js";
-import { computeStallReport, findMemberByThreadId, getSwarm } from "./store.js";
+import { computeStallReport, findMemberByThreadId, getSwarm, readBoardEntries } from "./store.js";
 import { startStallMonitor } from "./monitor.js";
 import { createWakeController } from "./wake.js";
 
@@ -48,6 +48,7 @@ async function harness(t) {
       },
       async move({ sessionID, directory }) { sessions[sessionID].location.directory = directory; },
       async wait({ sessionID }) { calls.push(["wait", sessionID]); },
+      async synthetic(input) { calls.push(["synthetic", input]); },
       async command({ sessionID, name, text, delivery }) {
         await commands[name].execute({ sessionID, prompt: { text }, delivery });
       },
@@ -159,6 +160,101 @@ test("OpenCode V2 command, per-session isolation, sharding, child permissions, w
   assert.deepEqual(calls.filter(([op]) => op === "interrupt").map(([, args]) => args.sessionID).sort(), [a, b, helper, verifier].sort());
   stop();
   assert.equal(events[0].aborted, true);
+});
+
+test("the coordinator gets PASS in the original tool call, with one report and no queued wake", async (t) => {
+  const { run, calls, swarm, hooks } = await harness(t);
+  const worker = (await swarm("root", "add", { name: "dev", brief: "Review" })).spawned[0].sessionID;
+  const wait = run("root", "swarm_wait");
+  const verifier = (await run(worker, "post_message", { body: "[done] Checked" })).auto_verifier.sessionID;
+  await run(worker, "swarm_wait");
+  await run(verifier, "post_message", { body: "@coordinator PASS checked" });
+  const result = await wait;
+  assert.equal(result.status, "messages_ready");
+  assert.equal(result.posts.length, 1);
+  assert.equal((await run("root", "swarm_wait")).status, "ready_to_complete");
+  const done = await swarm("root", "complete", { summary: "Checked." });
+  assert.equal(done.cleanup.removed, true);
+  assert.equal(done.summary, "Checked.");
+  assert.match(done.next, /final answer/i);
+  assert.equal((await swarm("root", "complete")).ok, false);
+  for (const sessionID of [worker, verifier, "root", "root"]) await hooks["experimental.idle"]({ sessionID });
+  assert.equal((await run(verifier, "post_message", { body: "@coordinator PASS late" })).ok, false);
+  assert.equal(calls.filter(([op, input]) => op === "prompt" && input.sessionID === "root").length, 0);
+});
+
+test("concurrent completion delivers one success, preserves the posted summary and cancels each child once", async (t) => {
+  const { run, calls, swarm } = await harness(t);
+  const { swarm_id: id } = await swarm("root", "add", { name: "dev", brief: "Review" });
+  await run("root", "post_message", { body: "[done] Checked." });
+  const complete = () => swarm("root", "complete", { summary: "Checked.", cleanup: false });
+  const results = await Promise.all([complete(), complete()]);
+  assert.equal(results.filter((r) => r.ok).length, 1);
+  assert.equal(calls.filter(([op]) => op === "interrupt").length, 1);
+  assert.equal(readBoardEntries(id).filter((p) => p.text === "[done] Checked.").length, 1);
+});
+
+test("a missed wake times out in the current turn without consuming later mentions", async (t) => {
+  const previous = process.env.T3_SWARM_STALL_TIMEOUT_MS;
+  process.env.T3_SWARM_STALL_TIMEOUT_MS = "25";
+  t.after(() => {
+    if (previous === undefined) delete process.env.T3_SWARM_STALL_TIMEOUT_MS;
+    else process.env.T3_SWARM_STALL_TIMEOUT_MS = previous;
+  });
+  const { run, swarm } = await harness(t);
+  const worker = (await swarm("root", "add", { name: "dev", brief: "Review" })).spawned[0].sessionID;
+  assert.equal((await run("root", "swarm_wait")).status, "timeout");
+  await run(worker, "post_message", { body: "@coordinator review" });
+  assert.equal((await run("root", "swarm_wait")).status, "messages_ready");
+});
+
+test("coordinator wait releases on stop, user input, or child idle without a post", async (t) => {
+  const { run, swarm, hooks } = await harness(t);
+  const worker = (await swarm("root", "add", { name: "dev", brief: "Review" })).spawned[0].sessionID;
+  const stop = new AbortController();
+  const stopped = run("root", "swarm_wait", {}, stop.signal);
+  await new Promise(setImmediate);
+  stop.abort();
+  await assert.rejects(stopped, /abort/i);
+  const steered = run("root", "swarm_wait");
+  await new Promise(setImmediate);
+  await hooks.prompt({ sessionID: "root", delivery: "steer" });
+  assert.equal((await steered).status, "user_input");
+  const waiting = run("root", "swarm_wait");
+  await new Promise(setImmediate);
+  await hooks["experimental.idle"]({ sessionID: worker });
+  assert.equal((await waiting).status, "review_needed");
+});
+
+test("a child going idle before the wait cannot park the coordinator or split a late reply into a new turn", async (t) => {
+  const { run, swarm, hooks, calls } = await harness(t);
+  const worker = (await swarm("root", "add", { name: "dev", brief: "Check" })).spawned[0].sessionID;
+  await hooks["experimental.idle"]({ sessionID: worker });
+  assert.equal((await run("root", "swarm_wait")).status, "review_needed");
+  await run(worker, "post_message", { body: "@coordinator late result" });
+  assert.equal((await run("root", "swarm_wait")).posts[0].text, "@coordinator late result");
+  assert.ok(!calls.some(([op, input]) => op === "prompt" && input.sessionID === "root"));
+});
+
+test("premature coordinator idle gets a bounded same-execution reminder, even when PASS is already read", async (t) => {
+  const { run, swarm, hooks, calls } = await harness(t);
+  const worker = (await swarm("root", "add", { name: "dev", brief: "Check" })).spawned[0].sessionID;
+  const idle = () => hooks["experimental.idle"]({ sessionID: "root" });
+  const reminders = () => calls.filter(([op, input]) => op === "synthetic" && input.sessionID === "root");
+  await idle();
+  assert.match(reminders()[0][1].text, /swarm_wait/);
+  const verifier = (await run(worker, "post_message", { body: "[done] Checked" })).auto_verifier.sessionID;
+  await run(worker, "swarm_wait");
+  await run(verifier, "post_message", { body: "PASS verified" });
+  await run("root", "read_board");
+  await idle();
+  assert.match(reminders()[1][1].text, /complete/);
+  await idle();
+  assert.equal(reminders().length, 2);
+  assert.ok(!calls.some(([op, input]) => op === "prompt" && input.sessionID === "root"));
+  await swarm("root", "complete");
+  await idle();
+  assert.equal(reminders().length, 2);
 });
 
 test("model discovery strips credentials, worktree moves before prompt, same session switches model", async (t) => {

@@ -1,6 +1,7 @@
 // Swarm board tools and lifecycle handlers shared by all sessions at an OpenCode location.
 
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -188,6 +189,9 @@ export function createT3SwarmExtension({
     const postTimestamps = new Map();
     const monitors = new Map();
     const spawning = new Set();
+    const coordinatorWaits = new Map();
+    const lastIdleReminder = new Map();
+    const completing = new Set();
 
     function buildCoverageNudge(state) {
       const unassigned = computeUnassignedUnits(state);
@@ -358,6 +362,7 @@ export function createT3SwarmExtension({
     }
 
     function stopMonitor(swarmId) {
+      lastIdleReminder.delete(swarmId);
       monitors.get(swarmId)?.stop();
       monitors.delete(swarmId);
       panelOpenedForSwarm.delete(swarmId);
@@ -467,6 +472,7 @@ export function createT3SwarmExtension({
         const input = params || {};
         const action = String(input.action || "");
         let provisional;
+        let closing;
         try {
           if (action === "models") {
             const caps = await bridge.getCapabilities();
@@ -748,6 +754,10 @@ export function createT3SwarmExtension({
               return toolJson({ ok: false, error: "Only @coordinator may complete the swarm." }, { isError: true });
             }
             if ([...spawning].some((key) => key.startsWith(`${swarmId}/`))) throw new Error("Wait for pending worker launches before completing.");
+            if (completing.has(swarmId)) throw new Error("Completion already in progress.");
+            closing = swarmId;
+            completing.add(swarmId);
+            updateMember(swarmId, caller.name, { state: "working" });
             // Cancel any remaining live worker tasks cleanly.
             const cancelled = [];
             for (const m of Object.values(state.roster)) {
@@ -758,8 +768,13 @@ export function createT3SwarmExtension({
               }
               updateMember(swarmId, m.name, { state: "killed" });
             }
-            if (input.summary) {
-              appendPost(swarmId, { from: "coordinator", text: `[done] ${String(input.summary).trim()}`, kind: "status" });
+            const summary = input.summary?.trim();
+            if (summary) {
+              const text = `[done] ${summary}`;
+              const last = readBoardEntries(swarmId).at(-1);
+              if (last?.agent !== "coordinator" || last.channel !== MAIN || last.text !== text) {
+                appendPost(swarmId, { from: "coordinator", text, kind: "status" });
+              }
             }
             setSwarmStatus(swarmId, "completed");
             const shouldCleanup = input.cleanup !== false;
@@ -767,7 +782,11 @@ export function createT3SwarmExtension({
               ? cleanupSwarm(swarmId)
               : { removed: false, panelStopped: stopPanelProcess(swarmDirOf(swarmId)) };
             stopMonitor(swarmId);
-            return toolJson({ ok: true, swarm_id: swarmId, status: "completed", cancelled, cleanup: cleaned });
+            return toolJson({
+              ok: true, swarm_id: swarmId, status: "completed", cancelled, cleanup: cleaned,
+              ...(summary ? { summary } : {}),
+              next: "Give the user one final answer in chat now, including results, checks and remaining limits. Do not repeat a report already sent.",
+            });
           }
 
           return toolJson({ ok: false, error: `Unknown swarm action "${action}".` }, { isError: true });
@@ -775,6 +794,7 @@ export function createT3SwarmExtension({
           if (err?._tag === "Tool.Error" || _signal?.aborted) throw err;
           return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) }, { isError: true });
         } finally {
+          if (closing) completing.delete(closing);
           // A rejected first add must not disable native subagents for the whole session.
           if (provisional) {
             const { swarmId, coordinatorThreadId, createdAt } = provisional;
@@ -954,12 +974,45 @@ export function createT3SwarmExtension({
       },
     });
 
+    // Keep the host's user turn open. Board changes can come from a different worktree runtime.
+    async function waitForCoordinator(swarmId, member, since, mentionsOnly, signal) {
+      const id = member.threadId;
+      if (coordinatorWaits.has(id)) throw new Error("Coordinator is already waiting.");
+      const input = new AbortController();
+      const timeout = AbortSignal.timeout(stallTimeoutMs);
+      const stop = AbortSignal.any([signal, input.signal, timeout]);
+      const watcher = fs.watch(swarmDirOf(swarmId));
+      coordinatorWaits.set(id, input);
+      try {
+        // Subscribe before rechecking, and stay working so mentions don't enqueue a second prompt.
+        updateMember(swarmId, member.name, { state: "working", wakeMode: mentionsOnly ? "mentions" : "any" });
+        for (;;) {
+          stop.throwIfAborted();
+          const state = getSwarm(swarmId);
+          if (state.status !== "running") throw new Error("Swarm stopped.");
+          const progress = evaluateSwarmProgress(state, readBoardEntries(swarmId));
+          if (!progress.anyWorking || progress.allTracksDoneAndPassed ||
+              checkPendingWakePosts(swarmId, member, since, mentionsOnly).length) return;
+          // A single notification may cover the whole atomic rename batch.
+          await once(watcher, "change", { signal: stop });
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (timeout.aborted) return "timeout";
+        if (input.signal.reason === "steer") return "user_input";
+        throw error;
+      } finally {
+        watcher.close();
+        coordinatorWaits.delete(id);
+      }
+    }
+
     // --- Tool 4: swarm_wait ---
     host.registerTool({
       name: "swarm_wait",
       label: "Swarm Wait",
       description:
-        "Return matching unread posts immediately, or park as waiting and end your turn. OpenCode resumes the same session on a wake.",
+        "Return matching unread posts or wait for updates. Coordinators stay in this turn while children work. Workers end their turn on waiting.",
       promptSnippet:
         "Park as waiting at 0 tokens after posting [done]/[blocked] (returns immediately if unread matching posts already arrived).",
       parameters: {
@@ -976,6 +1029,17 @@ export function createT3SwarmExtension({
         }
         const mentionsOnly = params?.mentions_only !== false;
         const sinceSeq = typeof params?.since === "number" ? params.since : Number(member.lastReadSeq) || 0;
+        // A child can go idle before this call. Never tell the native coordinator to end T3's turn.
+        const hold = member.role === "coordinator" && ctx?.sessionID;
+        if (hold) {
+          const status = await waitForCoordinator(swarmId, member, sinceSeq, mentionsOnly, _signal);
+          if (status) return toolJson({
+            ok: true, status,
+            next: status === "timeout"
+              ? "Check progress and use swarm_wait again if needed. Do not end the turn while work continues."
+              : "Handle the user's new instructions before continuing.",
+          });
+        }
 
         // If matching posts already arrived while we were working, deliver them immediately!
         const pending = checkPendingWakePosts(swarmId, member, sinceSeq, mentionsOnly);
@@ -992,13 +1056,21 @@ export function createT3SwarmExtension({
         // Never park @coordinator when all worker tracks are already done and verified PASS.
         if (member.role === "coordinator") {
           const entries = readBoardEntries(swarmId);
-          const progress = evaluateSwarmProgress(state, entries);
+          const progress = evaluateSwarmProgress(getSwarm(swarmId), entries);
           if (progress.allTracksDoneAndPassed) {
             return toolJson({
               ok: true,
               status: "ready_to_complete",
               has_fresh_verifier_pass: true,
               next: "All worker tracks are done and verified PASS. Post [done] summary and call swarm{action:'complete'} now.",
+            });
+          }
+          if (hold) {
+            const coverage = buildCoverageNudge(state);
+            return toolJson({
+              ok: true, status: "review_needed",
+              ...(coverage ? { coverage_nudge: coverage } : {}),
+              next: "No child is working. Resolve blockers or missing verification now, or report the blocker to the user. Do not wait for a later wake.",
             });
           }
         }
@@ -1027,7 +1099,12 @@ export function createT3SwarmExtension({
 
     // --- Lifecycle Hooks (live activity, write/glob guards, error/quota tracking, auto-waiting) ---
     host.on("session_shutdown", () => {
+      for (const wait of coordinatorWaits.values()) wait.abort();
       for (const id of monitors.keys()) stopMonitor(id);
+    });
+
+    host.on("prompt", ({ sessionID, delivery }) => {
+      if (delivery === "steer") coordinatorWaits.get(sessionID)?.abort("steer");
     });
 
     host.on("session_deleted", (_event, ctx) => {
@@ -1120,6 +1197,23 @@ export function createT3SwarmExtension({
     const markIdleIfMember = async (event, ctx) => {
       const { swarmId, state, member } = resolveContext(ctx);
       if (state?.status === "running" && member && (member.state === "working" || member.pendingQuestions?.length)) {
+        // Input admitted before idle stays in T3's original execution. A later wake can be invisible.
+        if (event.resume && member.role === "coordinator" && !member.pendingQuestions?.length &&
+            bridge.remindCoordinator && lastIdleReminder.get(swarmId) !== state.nextSeq) {
+          const progress = evaluateSwarmProgress(state, readBoardEntries(swarmId));
+          if (progress.allTracksDoneAndPassed || progress.anyWorking) {
+            lastIdleReminder.set(swarmId, state.nextSeq);
+            try {
+              await bridge.remindCoordinator(member.threadId, progress.allTracksDoneAndPassed
+                ? 'Verification passed. Call swarm{action:"complete"} and report the result to the user in this turn.'
+                : 'Children are still working. Call swarm_wait in this turn instead of ending with a status update.');
+              return;
+            } catch {
+              // Keep normal mention delivery available if the host rejects synthetic input.
+              console.warn("Swarm coordinator reminder rejected; falling back to board wakes.");
+            }
+          }
+        }
         updateMember(swarmId, member.name, { state: "waiting", activity: "", activityKind: "", pendingQuestions: [] });
         if (event.resume && member.lastReadSeq < state.nextSeq - 1) {
           const pending = checkPendingWakePosts(swarmId, member, member.lastReadSeq, member.wakeMode !== "any");

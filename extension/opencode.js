@@ -104,6 +104,10 @@ export function openCodeSessions(ctx) {
       await session.prompt({ sessionID, text, delivery: "queue" });
     },
 
+    remindCoordinator(sessionID, text) {
+      return session.synthetic({ sessionID, text });
+    },
+
     cancelTask(sessionID) {
       return session.interrupt({ sessionID, resume: false });
     },

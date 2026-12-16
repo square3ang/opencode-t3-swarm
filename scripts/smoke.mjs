@@ -23,7 +23,19 @@ const model = http.createServer(async (request, response) => {
   if (previous) reports.push(previous);
   prompts.push({ worker, verifier, tools: tools?.map((t) => t.function.name) });
   const calls = [];
-  if (worker) {
+  const delivery = received("Test final delivery.");
+  if (received("You are @pilot (role: worker")) {
+    await delay(250);
+    calls.push(["post_message", { body: "[done] Reviewed" }]);
+  } else if (delivery) {
+    calls.push(
+      ["swarm", { action: "add", name: "pilot", brief: "Review" }],
+      ["swarm_wait", {}],
+    );
+    if (results.some((r) => r.content.includes('"status": "ready_to_complete"'))) {
+      calls.push(["swarm", { action: "complete", summary: "Reviewed" }]);
+    }
+  } else if (worker) {
     calls.push(["read_board", {}], ["post_message", { body: "[done] Offline inspection complete." }]);
     if (received("SWARM BOARD WAKE-UP")) calls.push(["post_message", { body: "[done] Rechecked." }], ["swarm_wait", {}]);
   } else if (verifier) {
@@ -61,7 +73,7 @@ const model = http.createServer(async (request, response) => {
   const delta = next ? { tool_calls: [{
     index: 0, id: `call_${prompts.length}`, type: "function",
     function: { name: next[0], arguments: JSON.stringify(next[1]) },
-  }] } : { content: "Finished." };
+  }] } : { content: delivery && previous?.includes('"status": "completed"') ? "Review delivered." : "Finished." };
   response.writeHead(200, { "content-type": "text/event-stream" });
   const send = (delta, finish_reason) => response.write(`data: ${JSON.stringify({
     id: "offline", model: "fixture", created: 1, object: "chat.completion.chunk",
@@ -174,6 +186,15 @@ try {
   await api(`session/${parent.id}/command`, { name: "swarm", text: "Finish the fixture." });
   await until(() => state().status === "completed");
   await until(() => !fs.existsSync(panelPort));
+  const delivery = await api("session", { title: "Delivery", model: { providerID: "fixture", id: "fixture" } });
+  await api(`session/${delivery.id}/command`, { name: "swarm", text: "Test final delivery." });
+  const messages = await until(async () => {
+    const list = await api(`session/${delivery.id}/message`);
+    return list.some((m) => m.type === "idle") && list;
+  });
+  const replies = messages.filter((m) => m.type === "assistant").flatMap((m) =>
+    m.content.filter((part) => part.type === "text").map((part) => part.text));
+  assert.deepEqual(replies, ["Review delivered."], "the first execution must end with the final report only");
   console.log("PASS: /swarm, child identity, helper, deletion, board, idle, model switch, wake, verifier, panel and completion via OpenCode.");
 } catch (error) {
   console.error(logs.split("\n").filter((line) => /plugin|ERROR|WARN/i.test(line)).slice(-5), prompts.slice(-1), reports.slice(-2));
