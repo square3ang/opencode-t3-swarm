@@ -116,6 +116,7 @@ export function evaluateSwarmProgress(state, entries) {
 
 export function startStallMonitor({
   getSwarmId,
+  checkPanel,
   wakeController,
   intervalMs = DEFAULT_MONITOR_INTERVAL_MS,
   stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
@@ -144,6 +145,7 @@ export function startStallMonitor({
         return { action: "skipped", reason: "not_running" };
       }
 
+      checkPanel?.();
       if (state.roster.coordinator?.pendingQuestions?.length) {
         return { action: "skipped", reason: "awaiting_user" };
       }

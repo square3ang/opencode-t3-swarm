@@ -107,6 +107,7 @@ const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", 
   env: {
     PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
     XDG_STATE_HOME: `${root}/state`, XDG_DATA_HOME: `${root}/data`, T3_SWARM_ROOT: `${root}/boards`,
+    T3_SWARM_MONITOR_INTERVAL_MS: "250",
     OPENCODE_PASSWORD: password, FIXTURE_KEY: "offline",
   },
 });
@@ -175,6 +176,16 @@ try {
   const panel = await (await fetch(`http://127.0.0.1:${port}/api/swarm`)).json();
   assert.equal(panel.swarm, swarmId);
   assert.ok(panel.members.some((m) => m.conversation_id === worker.id));
+  const panelPid = path.join(board, swarmId, "panel.pid");
+  for (const signal of ["SIGKILL", "SIGTERM"]) {
+    const pid = Number(fs.readFileSync(panelPid, "utf8"));
+    assert.ok(pid > 1);
+    process.kill(pid, signal);
+    await until(() => fs.existsSync(panelPid) && Number(fs.readFileSync(panelPid, "utf8")) !== pid);
+    assert.equal(Number(fs.readFileSync(panelPort, "utf8")), port);
+    const restored = await (await fetch(`http://127.0.0.1:${port}/api/swarm`)).json();
+    assert.equal(restored.swarm, swarmId);
+  }
   assert.equal(state().roster.audit.steps, 4);
   assert.ok(prompts.some((p) => p.verifier && !p.tools.includes("subagent")));
   assert.ok(reports.some((r) => r.includes('"has_fresh_verifier_pass": true')));
@@ -195,6 +206,7 @@ try {
   const replies = messages.filter((m) => m.type === "assistant").flatMap((m) =>
     m.content.filter((part) => part.type === "text").map((part) => part.text));
   assert.deepEqual(replies, ["Review delivered."], "the first execution must end with the final report only");
+  assert.equal(fs.existsSync(panelPort), false, "completed boards must stay stopped");
   console.log("PASS: /swarm, child identity, helper, deletion, board, idle, model switch, wake, verifier, panel and completion via OpenCode.");
 } catch (error) {
   console.error(logs.split("\n").filter((line) => /plugin|ERROR|WARN/i.test(line)).slice(-5), prompts.slice(-1), reports.slice(-2));

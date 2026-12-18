@@ -215,6 +215,29 @@ test("concurrent panel serve --reuse spawns only one server and watchdog exits o
   }
 });
 
+test("recovery leaves another swarm on the previous port untouched", async (t) => {
+  const root = makeRoot();
+  const previous = process.env.T3_SWARM_ROOT;
+  process.env.T3_SWARM_ROOT = root;
+  t.after(() => {
+    if (previous === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  for (const id of ["first", "second"]) createSwarm({ id, title: id });
+  const first = await startPanelProcess(root, "first");
+  t.after(() => first.child.kill());
+  fs.writeFileSync(path.join(root, "second", "panel.port"), String(first.info.port));
+  fs.writeFileSync(path.join(root, "second", "panel.pid"), String(first.info.pid));
+  const second = await startPanelProcess(root, "second", { extraArgs: ["--reuse"] });
+  t.after(() => second.child.kill());
+  assert.notEqual(second.info.port, first.info.port);
+  for (const { info } of [first, second]) {
+    const health = await fetch(`${info.url}health`);
+    assert.equal(health.headers.get("x-swarm-id"), info.swarmId);
+  }
+});
+
 test("readTail reads only bounded trailing bytes and whole lines", async () => {
   const { readTail } = await import("./panel.mjs");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-swarm-readtail-"));

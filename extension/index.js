@@ -94,7 +94,8 @@ async function ensureLivePanel(swarmId, bridge, { forcePreview = false } = {}) {
     const existing = Number(fs.readFileSync(portPath, "utf8").trim());
     if (Number.isInteger(existing) && existing > 0) {
       try {
-        const res = await fetch(`http://127.0.0.1:${existing}/health`, { signal: AbortSignal.timeout(800) });
+        const res = await fetch(`http://127.0.0.1:${existing}/health`, { signal: AbortSignal.timeout(800), redirect: "error" });
+        await res.body?.cancel();
         if (res.ok && res.headers.get("x-swarm-id") === swarmId) {
           port = existing;
           reused = true;
@@ -184,7 +185,6 @@ export function createT3SwarmExtension({
   stallTimeoutMs = Number(process.env.T3_SWARM_STALL_TIMEOUT_MS) || DEFAULT_STALL_TIMEOUT_MS,
 } = {}) {
   return function registerSwarm(host) {
-    const panelOpenedForSwarm = new Set();
     const panelOpeningBySwarm = new Map();
     const postTimestamps = new Map();
     const monitors = new Map();
@@ -352,20 +352,28 @@ export function createT3SwarmExtension({
 
     function ensureMonitorRunning(swarmId) {
       if (monitors.has(swarmId)) return;
+      const checkPanel = () => {
+        const dir = swarmDirOf(swarmId);
+        if (!fs.existsSync(path.join(dir, "panel.last-port")) && !fs.existsSync(path.join(dir, "panel.port"))) return;
+        void maybeOpenPanel(swarmId).then((res) => {
+          if (res?.error) console.error("Swarm panel recovery:", res.error);
+        }).catch((err) => console.error("Swarm panel recovery:", err.message));
+      };
       monitors.set(swarmId, startStallMonitor({
         getSwarmId: () => swarmId,
+        checkPanel,
         wakeController,
         intervalMs: monitorIntervalMs,
         stallTimeoutMs,
         maxWorkers: DEFAULT_MAX_WORKERS,
       }));
+      checkPanel();
     }
 
     function stopMonitor(swarmId) {
       lastIdleReminder.delete(swarmId);
       monitors.get(swarmId)?.stop();
       monitors.delete(swarmId);
-      panelOpenedForSwarm.delete(swarmId);
       panelOpeningBySwarm.delete(swarmId);
       for (const key of postTimestamps.keys()) if (key.startsWith(`${swarmId}/`)) postTimestamps.delete(key);
     }
@@ -392,7 +400,7 @@ export function createT3SwarmExtension({
         ? configureSwarm(swarmId, { panel, auto_verifier })
         : getSwarm(swarmId);
       if (!forcePreview && !(state.panel ?? autoPanel)) return null;
-      if (!forcePreview && panelOpenedForSwarm.has(swarmId)) return null;
+      if (state.status !== "running") return null;
 
       // Deduplicate concurrent tool calls in the same turn so only one panel server starts.
       const inflight = panelOpeningBySwarm.get(swarmId);
@@ -404,7 +412,7 @@ export function createT3SwarmExtension({
       const run = (async () => {
         try {
           const res = await ensureLivePanel(swarmId, bridge, { forcePreview });
-          if (res.port) panelOpenedForSwarm.add(swarmId);
+          if (res.reused && !forcePreview) return null;
           return res;
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
@@ -572,7 +580,6 @@ export function createT3SwarmExtension({
           if (action === "panel") {
             const { swarmId, state } = resolveContext(ctx);
             if (!state) return toolJson({ ok: false, error: "No active swarm to display." }, { isError: true });
-            panelOpenedForSwarm.delete(swarmId);
             const panelInfo = await maybeOpenPanel(swarmId, { forcePreview: true, panel: true });
             return toolJson({ ok: true, swarm_id: swarmId, panel: panelInfo });
           }

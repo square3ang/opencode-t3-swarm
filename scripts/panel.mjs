@@ -578,8 +578,15 @@ export function createPanelServer(swarmId, { stallMinutes = 10, onActivity } = {
   const preloadJs = buildPreloadJs(swarmId);
 
   return http.createServer((req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1");
+    let url;
+    try {
+      url = new URL(req.url || "/", "http://127.0.0.1");
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
 
+    onActivity?.();
     if (req.method === "GET" && url.pathname === "/health") {
       res.writeHead(200, {
         "Content-Type": "text/plain; charset=utf-8",
@@ -589,8 +596,6 @@ export function createPanelServer(swarmId, { stallMinutes = 10, onActivity } = {
       res.end(`ok ${swarmId}\n`);
       return;
     }
-
-    onActivity?.();
 
     if (req.method === "GET" && url.pathname === "/preload.js") {
       res.writeHead(200, {
@@ -644,7 +649,7 @@ export function createPanelServer(swarmId, { stallMinutes = 10, onActivity } = {
           return;
         }
         res.writeHead(200, { "Content-Type": mime, "Cache-Control": "private, max-age=3600", "Referrer-Policy": "no-referrer" });
-        fs.createReadStream(target).pipe(res);
+        fs.createReadStream(target).on("error", () => res.destroy()).pipe(res);
       } catch {
         res.writeHead(404);
         res.end("not found");
@@ -667,7 +672,7 @@ export function createPanelServer(swarmId, { stallMinutes = 10, onActivity } = {
           "Cache-Control": "no-store",
           "Referrer-Policy": "no-referrer",
         });
-        fs.createReadStream(filePath).pipe(res);
+        fs.createReadStream(filePath).on("error", () => res.destroy()).pipe(res);
         return;
       }
     }
@@ -705,7 +710,6 @@ function writeFileAtomic(filePath, text) {
 }
 
 async function acquirePanelLock(dir, timeoutMs = 6000) {
-  fs.mkdirSync(dir, { recursive: true });
   const lockDir = path.join(dir, ".panel.lock");
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -745,7 +749,7 @@ async function probeHealthyPanel(dir, swarmId) {
   if (!Number.isInteger(port) || port <= 0) return null;
   const pid = fs.existsSync(pidPath) ? Number(fs.readFileSync(pidPath, "utf8").trim()) : 0;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(800) });
+    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(800), redirect: "error" });
     if (res.ok && res.headers.get("x-swarm-id") === swarmId) {
       return { port, pid: Number.isInteger(pid) && pid > 0 ? pid : 0 };
     }
@@ -784,9 +788,13 @@ async function cmdServe(swarmId, flags) {
   const pidPath = path.join(dir, "panel.pid");
   const portPath = path.join(dir, "panel.port");
   const statePath = path.join(dir, "state.json");
+  const lastPortPath = path.join(dir, "panel.last-port");
 
   const releaseLock = await acquirePanelLock(dir);
   try {
+    if (JSON.parse(fs.readFileSync(statePath, "utf8")).status !== "running") {
+      throw new Error("Swarm is no longer running.");
+    }
     if (flags["--reuse"]) {
       const existing = await probeHealthyPanel(dir, swarmId);
       if (existing) {
@@ -803,9 +811,19 @@ async function cmdServe(swarmId, flags) {
       }
     }
 
-    const oldPid = fs.existsSync(pidPath) ? Number(fs.readFileSync(pidPath, "utf8").trim()) : 0;
-    stopPanelProcess(dir);
-    if (oldPid) await waitForProcessExit(oldPid, 500);
+    let preferred = port;
+    if (flags["--reuse"]) {
+      // A dead server's PID may already belong to another process.
+      const previous = fs.existsSync(lastPortPath) ? lastPortPath : portPath;
+      if (!port && fs.existsSync(previous)) {
+        const saved = Number(fs.readFileSync(previous, "utf8"));
+        if (Number.isInteger(saved) && saved > 0 && saved <= 65535) preferred = saved;
+      }
+    } else {
+      const oldPid = fs.existsSync(pidPath) ? Number(fs.readFileSync(pidPath, "utf8").trim()) : 0;
+      stopPanelProcess(dir);
+      if (oldPid) await waitForProcessExit(oldPid, 500);
+    }
 
     let lastRequestAt = Date.now();
     const server = createPanelServer(swarmId, {
@@ -815,18 +833,25 @@ async function cmdServe(swarmId, flags) {
       },
     });
 
-    await new Promise((resolve, reject) => {
+    const listen = (requested) => new Promise((resolve, reject) => {
       server.once("error", reject);
-      server.listen(port, "127.0.0.1", () => {
+      server.listen(requested, "127.0.0.1", () => {
         server.removeListener("error", reject);
         resolve();
       });
     });
+    try {
+      await listen(preferred);
+    } catch (error) {
+      if (preferred === port || error.code !== "EADDRINUSE") throw error;
+      await listen(0);
+    }
 
     const addr = server.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
     writeFileAtomic(pidPath, `${process.pid}\n`);
     writeFileAtomic(portPath, `${boundPort}\n`);
+    writeFileAtomic(lastPortPath, `${boundPort}\n`);
     releaseLock();
 
     let shuttingDown = false;
@@ -851,6 +876,7 @@ async function cmdServe(swarmId, flags) {
     // Self-exit if swarm is cleaned up, superseded by another panel, completed, or abandoned.
     const watchdogMs = Math.max(50, Number(process.env.T3_SWARM_PANEL_WATCHDOG_MS) || 10_000);
     const idleTimeoutMs = Math.max(1000, Number(process.env.T3_SWARM_PANEL_IDLE_MS) || 30 * 60_000);
+    let readFailures = 0;
     watchdog = setInterval(() => {
       try {
         if (!fs.existsSync(statePath) || !fs.existsSync(pidPath)) {
@@ -868,11 +894,12 @@ async function cmdServe(swarmId, flags) {
           return;
         }
         const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-        if (state?.status === "completed" && now - lastRequestAt > 60_000) {
+        readFailures = 0;
+        if (state?.status !== "running") {
           shutdown();
         }
       } catch {
-        shutdown();
+        if (++readFailures >= 3) shutdown();
       }
     }, watchdogMs);
     watchdog.unref();
