@@ -169,7 +169,7 @@ async function ensureLivePanel(swarmId, bridge, { forcePreview = false } = {}) {
   let previewError = "";
   if (port && bridge.openPreviewPort && (forcePreview || (!reused && port !== previousPort))) {
     try {
-      await bridge.openPreviewPort(port);
+      await bridge.openPreviewPort(port, getSwarm(swarmId).coordinatorThreadId);
       previewOpened = true;
     } catch (err) {
       previewError = err instanceof Error ? err.message : String(err);

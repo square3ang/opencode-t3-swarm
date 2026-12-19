@@ -42,7 +42,7 @@ Use a directory, not the `server.js` file. Global configuration makes the plugin
 
 The first command gives the current session the coordinator protocol. Further goals in that session steer the same swarm. The coordinator names the swarm, records a plan and assigns independent units. The panel starts on `127.0.0.1` by default. Open the returned URL to see Overview, Board, Members, Graph and Raw. On a remote server the URL is local to that server.
 
-On a desktop, the plugin opens the board in the default browser on the OpenCode host. Use `/swarm panel` to reopen it. Set `panel: false` to skip automatic startup.
+In T3 Code Desktop, set **Open links in** to the app. The plugin looks up the coordinator's T3 thread in the local T3 session database (read-only) and runs `t3 browser open` for that thread. Use `/swarm panel` to reopen it. Outside T3, open the returned URL manually. Set `panel: false` to skip automatic startup.
 
 While the coordinator is loaded, it checks an enabled panel every 30 seconds by default. If the server exits, it tries to restore the same URL without opening another tab. After an OpenCode restart, recovery resumes with the coordinator session. If another process took the port, the plugin opens the new URL. Completing the swarm stops the panel.
 

@@ -1,4 +1,9 @@
-import { spawn } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+
+const run = promisify(execFile);
+const preview = fileURLToPath(new URL("../scripts/preview.mjs", import.meta.url));
 
 // OpenCode V2 parentID creates a background subagent with native idle reports.
 function selectedModel(input, inherited) {
@@ -35,22 +40,9 @@ export function openCodeSessions(ctx) {
   }
 
   return {
-    async openPreviewPort(port) {
+    async openPreviewPort(port, sessionID) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid board port.");
-      const url = `http://127.0.0.1:${port}/`;
-      const [command, ...args] = process.platform === "darwin" ? ["open", url]
-        : process.platform === "win32" ? ["explorer.exe", url] : ["xdg-open", url];
-      if (command === "xdg-open" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-        throw new Error(`No desktop display. Open ${url} manually.`);
-      }
-      await new Promise((resolve, reject) => {
-        const child = spawn(command, args, { detached: true, stdio: "ignore" });
-        child.once("error", reject);
-        child.once("spawn", () => {
-          child.unref();
-          resolve();
-        });
-      });
+      await run("node", [preview, sessionID, String(port)], { timeout: 12000 });
     },
 
     async getCapabilities() {

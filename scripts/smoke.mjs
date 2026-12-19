@@ -1,5 +1,6 @@
 // Exercise the installed OpenCode server and its tool schemas without a hosted model.
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -104,11 +105,18 @@ fs.writeFileSync(path.join(config, "opencode.json"), JSON.stringify({
 fs.mkdirSync(path.join(root, "project"));
 // Record desktop launches without opening a browser during tests.
 const launches = path.join(root, "launches");
-fs.writeFileSync(path.join(root, "xdg-open"), '#!/bin/sh\necho "$1" >> "$HOME/launches"\n', { mode: 0o755 });
+const t3 = path.join(root, ".t3");
+fs.mkdirSync(path.join(t3, "bin"), { recursive: true });
+fs.mkdirSync(path.join(t3, "userdata"));
+fs.writeFileSync(path.join(t3, "userdata/client-settings.json"), '{"browserLinkTarget":"app"}');
+fs.writeFileSync(path.join(t3, "bin/t3"), `#!/bin/sh
+echo "$T3CODE_THREAD_ID $*" >> "$HOME/launches"
+echo "Opened in T3 Code's browser"
+`, { mode: 0o755 });
 const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], {
   cwd: path.join(root, "project"),
   env: {
-    PATH: `${root}:${process.env.PATH}`, DISPLAY: ":test", HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
+    PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
     XDG_STATE_HOME: `${root}/state`, XDG_DATA_HOME: `${root}/data`, T3_SWARM_ROOT: `${root}/boards`,
     T3_SWARM_MONITOR_INTERVAL_MS: "250",
     OPENCODE_PASSWORD: password, FIXTURE_KEY: "offline",
@@ -164,6 +172,11 @@ try {
   await api(`session/${helper.id}`, undefined, "DELETE");
   await until(() => state().roster.helper.state === "killed");
   assert.ok(!state().roster.verifier);
+  const db = new DatabaseSync(path.join(t3, "userdata/statev2.sqlite"));
+  db.exec("CREATE TABLE orchestration_v2_projection_provider_threads(thread_id,driver,payload_json,updated_at)");
+  db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('fixture-thread','opencode',?,1)")
+    .run(JSON.stringify({ nativeThreadRef: { nativeId: parent.id } }));
+  db.close();
   await api(`session/${parent.id}/command`, { name: "swarm", text: "Request a second inspection." });
   await until(() => state().roster.verifier?.state === "waiting");
   const verifier = await api(`session/${state().roster.verifier.threadId}`);
@@ -191,7 +204,7 @@ try {
     assert.equal(restored.swarm, swarmId);
   }
   if (process.platform === "linux") {
-    assert.equal(fs.readFileSync(launches, "utf8"), `http://127.0.0.1:${port}/\n`);
+    assert.equal(fs.readFileSync(launches, "utf8"), `fixture-thread browser open http://127.0.0.1:${port}/\n`);
   }
   assert.equal(state().roster.audit.steps, 4);
   assert.ok(prompts.some((p) => p.verifier && !p.tools.includes("subagent")));
