@@ -102,10 +102,13 @@ fs.writeFileSync(path.join(config, "opencode.json"), JSON.stringify({
   model: "fixture/fixture",
 }));
 fs.mkdirSync(path.join(root, "project"));
+// Record desktop launches without opening a browser during tests.
+const launches = path.join(root, "launches");
+fs.writeFileSync(path.join(root, "xdg-open"), '#!/bin/sh\necho "$1" >> "$HOME/launches"\n', { mode: 0o755 });
 const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], {
   cwd: path.join(root, "project"),
   env: {
-    PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
+    PATH: `${root}:${process.env.PATH}`, DISPLAY: ":test", HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
     XDG_STATE_HOME: `${root}/state`, XDG_DATA_HOME: `${root}/data`, T3_SWARM_ROOT: `${root}/boards`,
     T3_SWARM_MONITOR_INTERVAL_MS: "250",
     OPENCODE_PASSWORD: password, FIXTURE_KEY: "offline",
@@ -177,6 +180,7 @@ try {
   assert.equal(panel.swarm, swarmId);
   assert.ok(panel.members.some((m) => m.conversation_id === worker.id));
   const panelPid = path.join(board, swarmId, "panel.pid");
+  if (process.platform === "linux") await until(() => fs.existsSync(launches));
   for (const signal of ["SIGKILL", "SIGTERM"]) {
     const pid = Number(fs.readFileSync(panelPid, "utf8"));
     assert.ok(pid > 1);
@@ -185,6 +189,9 @@ try {
     assert.equal(Number(fs.readFileSync(panelPort, "utf8")), port);
     const restored = await (await fetch(`http://127.0.0.1:${port}/api/swarm`)).json();
     assert.equal(restored.swarm, swarmId);
+  }
+  if (process.platform === "linux") {
+    assert.equal(fs.readFileSync(launches, "utf8"), `http://127.0.0.1:${port}/\n`);
   }
   assert.equal(state().roster.audit.steps, 4);
   assert.ok(prompts.some((p) => p.verifier && !p.tools.includes("subagent")));

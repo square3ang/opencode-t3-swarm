@@ -86,6 +86,8 @@ function summarizeToolActivity(toolName, input) {
 async function ensureLivePanel(swarmId, bridge, { forcePreview = false } = {}) {
   const dir = swarmDirOf(swarmId);
   const portPath = path.join(dir, "panel.port");
+  const lastPortPath = path.join(dir, "panel.last-port");
+  const previousPort = fs.existsSync(lastPortPath) ? Number(fs.readFileSync(lastPortPath, "utf8")) : 0;
   let port = 0;
   let reused = false;
 
@@ -165,7 +167,7 @@ async function ensureLivePanel(swarmId, bridge, { forcePreview = false } = {}) {
   const url = port ? `http://127.0.0.1:${port}/` : "";
   let previewOpened = false;
   let previewError = "";
-  if (port && bridge.openPreviewPort && (!reused || forcePreview)) {
+  if (port && bridge.openPreviewPort && (forcePreview || (!reused && port !== previousPort))) {
     try {
       await bridge.openPreviewPort(port);
       previewOpened = true;
@@ -470,7 +472,7 @@ export function createT3SwarmExtension({
           channel: { type: "string", description: "Channel name for action:'channel'." },
           topic: { type: "string", description: "Channel topic for create." },
           members: { type: "array", items: { type: "string" }, description: "Member names for channel subscribe/unsubscribe/create." },
-          panel: { type: "boolean", description: "Set false to skip starting the local board panel." },
+          panel: { type: "boolean", description: "The local board opens automatically. Omit unless the user explicitly requests otherwise." },
           auto_verifier: { type: "boolean", description: "Set false to disable auto-spawning a fresh @verifier on worker [done]." },
           summary: { type: "string", description: "Completion summary for action:'complete'." },
           cleanup: { type: "boolean", description: "Remove temporary board dir on complete (default true)." },

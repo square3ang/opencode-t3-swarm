@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+
 // OpenCode V2 parentID creates a background subagent with native idle reports.
 function selectedModel(input, inherited) {
   if (input.model === undefined && input.provider === undefined && input.variant === undefined) return inherited;
@@ -33,6 +35,24 @@ export function openCodeSessions(ctx) {
   }
 
   return {
+    async openPreviewPort(port) {
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid board port.");
+      const url = `http://127.0.0.1:${port}/`;
+      const [command, ...args] = process.platform === "darwin" ? ["open", url]
+        : process.platform === "win32" ? ["explorer.exe", url] : ["xdg-open", url];
+      if (command === "xdg-open" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        throw new Error(`No desktop display. Open ${url} manually.`);
+      }
+      await new Promise((resolve, reject) => {
+        const child = spawn(command, args, { detached: true, stdio: "ignore" });
+        child.once("error", reject);
+        child.once("spawn", () => {
+          child.unref();
+          resolve();
+        });
+      });
+    },
+
     async getCapabilities() {
       const { data } = await ctx.model.list({ types: ["chat"] });
       return {
