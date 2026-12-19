@@ -1,6 +1,7 @@
 // Exercise the installed OpenCode server and its tool schemas without a hosted model.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import { WebSocketServer } from "ws";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -104,15 +105,33 @@ fs.writeFileSync(path.join(config, "opencode.json"), JSON.stringify({
 }));
 fs.mkdirSync(path.join(root, "project"));
 // Record desktop launches without opening a browser during tests.
-const launches = path.join(root, "launches");
+const launches = [];
 const t3 = path.join(root, ".t3");
 fs.mkdirSync(path.join(t3, "bin"), { recursive: true });
 fs.mkdirSync(path.join(t3, "userdata"));
-fs.writeFileSync(path.join(t3, "userdata/client-settings.json"), '{"browserLinkTarget":"app"}');
+const settings = path.join(t3, "userdata/client-settings.json");
+fs.writeFileSync(settings, '{"browserLinkTarget":"system"}');
 fs.writeFileSync(path.join(t3, "bin/t3"), `#!/bin/sh
-echo "$T3CODE_THREAD_ID $*" >> "$HOME/launches"
-echo "Opened in T3 Code's browser"
+test "$*" = "auth session issue --scope preview:operate --ttl 1m --label Swarm preview --token-only" || exit 1
+echo fixture
 `, { mode: 0o755 });
+const preview = http.createServer((req, res) => {
+  assert.equal(req.url, "/api/auth/websocket-ticket/rpc");
+  assert.equal(req.headers.authorization, "Bearer fixture");
+  res.end('{"ticket":"test"}');
+});
+new WebSocketServer({ server: preview }).on("connection", (ws, req) => {
+  assert.equal(req.url, "/ws?orchestrationProtocol=2&wsTicket=test");
+  ws.on("message", (data) => {
+    const { id, tag, payload } = JSON.parse(data);
+    assert.equal(tag, "preview.open");
+    launches.push(payload);
+    ws.send(JSON.stringify({ _tag: "Exit", requestId: id, exit: { _tag: "Success", value: payload } }));
+  });
+});
+preview.listen(0, "127.0.0.1");
+await once(preview, "listening");
+fs.writeFileSync(path.join(t3, "userdata/server-runtime.json"), JSON.stringify({ origin: `http://127.0.0.1:${preview.address().port}` }));
 const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], {
   cwd: path.join(root, "project"),
   env: {
@@ -193,7 +212,7 @@ try {
   assert.equal(panel.swarm, swarmId);
   assert.ok(panel.members.some((m) => m.conversation_id === worker.id));
   const panelPid = path.join(board, swarmId, "panel.pid");
-  if (process.platform === "linux") await until(() => fs.existsSync(launches));
+  if (process.platform === "linux") await until(() => launches.length);
   for (const signal of ["SIGKILL", "SIGTERM"]) {
     const pid = Number(fs.readFileSync(panelPid, "utf8"));
     assert.ok(pid > 1);
@@ -204,7 +223,8 @@ try {
     assert.equal(restored.swarm, swarmId);
   }
   if (process.platform === "linux") {
-    assert.equal(fs.readFileSync(launches, "utf8"), `fixture-thread browser open http://127.0.0.1:${port}/\n`);
+    assert.deepEqual(launches, [{ threadId: "fixture-thread", url: `http://127.0.0.1:${port}/`, runtime: "server", reveal: true }]);
+    assert.equal(fs.readFileSync(settings, "utf8"), '{"browserLinkTarget":"system"}');
   }
   assert.equal(state().roster.audit.steps, 4);
   assert.ok(prompts.some((p) => p.verifier && !p.tools.includes("subagent")));
@@ -234,6 +254,7 @@ try {
 } finally {
   clearTimeout(timeout);
   model.close();
+  preview.close();
   if (server.exitCode === null && server.signalCode === null) {
     server.kill();
     await once(server, "exit");
