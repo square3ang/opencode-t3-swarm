@@ -6,6 +6,7 @@ export const COORDINATOR_PROTOCOL = [
   "Collaborate with workers via the shared board using 4 native tools: `swarm`, `post_message`, `read_board`, `swarm_wait`.",
   "## Core rules",
   "1. **Do not do the work.** Delegate technical work to named workers (`swarm{action:\"add\", ...}`).",
+  'Use native OpenCode by default. Only when requested, add an AGY CLI worker or verifier with runtime:"agy", workspace:"inherit", no helpers. AGY uses its own permissions and model. Add an explicitly requested AGY verifier before workers; automatic new verifiers use OpenCode.',
   "2. **Name the swarm** with `swarm{action:\"title\", title:\"...\"}`. The board opens automatically. Leave `panel` unset unless the user requests otherwise. Share the live board URL with the user.",
   "3. **Manual Model Rule:** Leave `model` / `provider` unset to inherit your own model, UNLESS the user explicitly asks for a specific model or provider. Use `swarm{action:\"models\"}` to inspect available providers/models/options.",
   "4. **Workspace Isolation:** Prefer disjoint `owned_globs` on `inherit`. Use `workspace:\"share\"` only when worktree creation is authorized. Leave readers/verifiers on `inherit`.",

@@ -7,6 +7,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
 const root = fs.mkdtempSync(path.resolve(".smoke-"));
@@ -26,6 +27,7 @@ const model = http.createServer(async (request, response) => {
   prompts.push({ worker, verifier, tools: tools?.map((t) => t.function.name) });
   const calls = [];
   const delivery = received("Test final delivery.");
+  const standalone = received("Shared checkout. Assigned paths:");
   if (received("You are @pilot (role: worker")) {
     await delay(250);
     calls.push(["post_message", { body: "[done] Reviewed" }]);
@@ -57,6 +59,7 @@ const model = http.createServer(async (request, response) => {
     calls.push(
       ["swarm", { action: "title", title: "Offline", auto_verifier: false }],
       ["swarm", { action: "add", name: "audit", brief: "Inspect" }],
+      ["swarm", { action: "add", name: "external", runtime: "agy", brief: "Inspect offline" }],
       ["swarm", { action: "add", name: "lead", allow_helpers: true, brief: "Ask for help" }],
     );
     if (received("Request a second inspection.")) calls.push(
@@ -71,11 +74,13 @@ const model = http.createServer(async (request, response) => {
     }] }]);
     if (received("Finish the fixture.")) calls.push(["swarm", { action: "complete", cleanup: false }]);
   }
-  const next = calls[results.length];
+  const next = !standalone && calls[results.length];
   const delta = next ? { tool_calls: [{
     index: 0, id: `call_${prompts.length}`, type: "function",
     function: { name: next[0], arguments: JSON.stringify(next[1]) },
-  }] } : { content: delivery && previous?.includes('"status": "completed"') ? "Review delivered." : "Finished." };
+  }] } : { content: standalone
+    ? received("You are @verifier (verifier)") ? "PASS @coordinator verified" : "[done] @coordinator checked"
+    : delivery && previous?.includes('"status": "completed"') ? "Review delivered." : "Finished." };
   response.writeHead(200, { "content-type": "text/event-stream" });
   const send = (delta, finish_reason) => response.write(`data: ${JSON.stringify({
     id: "offline", model: "fixture", created: 1, object: "chat.completion.chunk",
@@ -132,15 +137,19 @@ new WebSocketServer({ server: preview }).on("connection", (ws, req) => {
 preview.listen(0, "127.0.0.1");
 await once(preview, "listening");
 fs.writeFileSync(path.join(t3, "userdata/server-runtime.json"), JSON.stringify({ origin: `http://127.0.0.1:${preview.address().port}` }));
-const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], {
+fs.writeFileSync(path.join(root, "agy"), `#!/usr/bin/env node
+console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",conversation_id:"offline-agy",response:"[done] @coordinator inspected"}}));
+`, { mode: 0o755 });
+const offline = {
   cwd: path.join(root, "project"),
   env: {
-    PATH: process.env.PATH, HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
+    PATH: `${root}${path.delimiter}${process.env.PATH}`, HOME: root, XDG_CONFIG_HOME: `${root}/config`, XDG_CACHE_HOME: `${root}/cache`,
     XDG_STATE_HOME: `${root}/state`, XDG_DATA_HOME: `${root}/data`, T3_SWARM_ROOT: `${root}/boards`,
     T3_SWARM_MONITOR_INTERVAL_MS: "250",
     OPENCODE_PASSWORD: password, FIXTURE_KEY: "offline",
   },
-});
+};
+const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"], offline);
 let logs = "";
 server.stderr.on("data", (chunk) => { logs += chunk; });
 const timeout = setTimeout(() => server.kill(), 25000);
@@ -211,6 +220,7 @@ try {
   const panel = await (await fetch(`http://127.0.0.1:${port}/api/swarm`)).json();
   assert.equal(panel.swarm, swarmId);
   assert.ok(panel.members.some((m) => m.conversation_id === worker.id));
+  assert.ok(panel.members.some((m) => m.runtime === "agy" && m.conversation_id === "offline-agy"));
   const panelPid = path.join(board, swarmId, "panel.pid");
   if (process.platform === "linux") await until(() => launches.length);
   for (const signal of ["SIGKILL", "SIGTERM"]) {
@@ -247,6 +257,37 @@ try {
     m.content.filter((part) => part.type === "text").map((part) => part.text));
   assert.deepEqual(replies, ["Review delivered."], "the first execution must end with the final report only");
   assert.equal(fs.existsSync(panelPort), false, "completed boards must stay stopped");
+  const mcp = spawn(process.execPath, [path.resolve(import.meta.dirname, "agy-mcp.mjs")], offline);
+  try {
+    const lines = createInterface({ input: mcp.stdout })[Symbol.asyncIterator]();
+    let id = 0;
+    async function call(name, args) {
+      mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: ++id, method: "tools/call", params: { name, arguments: args } }) + "\n");
+      const { result } = JSON.parse((await lines.next()).value);
+      assert.equal(result.isError, false, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    }
+    await call("swarm", { action: "title", title: "MCP", panel: false });
+    await call("swarm", { action: "add", name: "cli", brief: "Check offline" });
+    async function verify() {
+      for (let i = 0; i < 3; i++) {
+        const result = await call("swarm_wait", {});
+        if (result.status !== "messages_ready") break;
+      }
+      const status = await call("swarm", { action: "status" });
+      assert.ok(status.ready_to_complete, JSON.stringify(status.members));
+      return status.members.slice(1).map(m => m.conversationId);
+    }
+    const sessions = await verify();
+    assert.equal(new Set(sessions).size, 2);
+    assert.ok(sessions.every(id => id?.startsWith("ses")));
+    await call("post_message", { body: "@cli recheck" });
+    assert.deepEqual(await verify(), sessions);
+    await call("swarm", { action: "complete" });
+  } finally {
+    mcp.stdin.end();
+    await once(mcp, "close");
+  }
   console.log("PASS: /swarm, child identity, helper, deletion, board, idle, model switch, wake, verifier, panel and completion via OpenCode.");
 } catch (error) {
   console.error(logs.split("\n").filter((line) => /plugin|ERROR|WARN/i.test(line)).slice(-5), prompts.slice(-1), reports.slice(-2));

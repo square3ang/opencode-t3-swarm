@@ -143,7 +143,8 @@ function writeMirrorsUnlocked(dir, state) {
   const membersObj = {};
   for (const [name, m] of Object.entries(state.roster)) {
     membersObj[name] = {
-      conversation_id: m.threadId || "",
+      conversation_id: m.conversationId || m.threadId || "",
+      runtime: m.runtime || "opencode",
       model: m.model || "",
       role: m.role,
       workspace_mode: m.workspaceMode || (m.isolation === "worktree" ? "share" : "inherit"),
@@ -263,7 +264,7 @@ function slugify(text) {
   return base || "swarm";
 }
 
-export function createSwarm({ id, title, goal = "", coordinatorThreadId = "", coordinatorModel = "", autoVerifier = true }) {
+export function createSwarm({ id, title, goal = "", coordinatorThreadId = "", coordinatorModel = "", coordinatorRuntime = "opencode", autoVerifier = true }) {
   const swarmId = id ? validateSwarmId(id) : `${slugify(title || goal || "swarm")}-${crypto.randomBytes(3).toString("hex")}`;
   const dir = swarmDirOf(swarmId);
   const at = nowIso();
@@ -292,6 +293,7 @@ export function createSwarm({ id, title, goal = "", coordinatorThreadId = "", co
         coordinator: {
           name: "coordinator",
           role: "coordinator",
+          runtime: coordinatorRuntime,
           owner: "coordinator",
           isolation: "shared",
           workspaceMode: "inherit",
@@ -401,6 +403,7 @@ export function addMember(
   {
     name,
     role = "worker",
+    runtime = "opencode",
     owner = "coordinator",
     isolation = "shared",
     workspaceMode = "inherit",
@@ -442,6 +445,7 @@ export function addMember(
 
     const m = {
       name: validName,
+      runtime,
       role,
       autoVerifier,
       owner,
@@ -514,6 +518,7 @@ export function updateMember(swarmId, name, patch) {
     for (const field of [
       "taskId",
       "threadId",
+      "conversationId",
       "link",
       "branch",
       "model",
@@ -575,7 +580,7 @@ export function trackMarker(text) {
   return /^\s*(?:@#?[a-z0-9][a-z0-9_-]*[\s,:]*)*\[(done|blocked|reopen(?:ed)?)\]/i.exec(text)?.[1].toLowerCase();
 }
 
-function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "message", control = null }) {
+function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "message", control = null, reviewHead }) {
   const author = String(from || "").toLowerCase();
   const chan = String(channel || MAIN).toLowerCase().replace(/^#/, "") || MAIN;
   if (!author) throw new Error("author is required");
@@ -584,6 +589,12 @@ function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "mess
   const names = Object.keys(state.roster);
   const body = String(text ?? "");
   const seq = state.nextSeq;
+  if (reviewHead !== undefined && state.roster[author]?.role === "verifier" && verifierVerdict(body) === "PASS") {
+    const workers = Object.values(state.roster).filter(m => m.role === "worker" && m.state !== "killed");
+    if (!workers.length || workers.some(m => m.trackStatus !== "done" || m.lastPostSeq >= reviewHead)) {
+      throw new Error("Review incomplete or superseded by a worker update.");
+    }
+  }
   const at = nowIso();
 
   if (chan !== MAIN && !Object.hasOwn(state.channels, chan)) {

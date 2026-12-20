@@ -40,6 +40,11 @@ export function openCodeSessions(ctx) {
   }
 
   return {
+    directory: ctx.location.directory,
+    async authorizeAgy(sessionID, signal) {
+      await ctx.permission.assert({ sessionID, action: "subagent", resources: ["agy"] }, { signal });
+      await ctx.permission.assert({ sessionID, action: "shell", resources: ["agy --no-server --print"] }, { signal });
+    },
     async openPreviewPort(port, sessionID) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid board port.");
       await run("node", [preview, sessionID, String(port)], { timeout: 12000 });

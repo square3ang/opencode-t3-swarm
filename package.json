@@ -6,7 +6,7 @@
   "type": "module",
   "license": "MIT",
   "exports": { ".": "./server.js" },
-  "files": ["server.js", "extension/*.js", "!extension/t3-bridge.js", "scripts/channels.mjs", "scripts/panel.mjs", "scripts/preview.mjs", "assets/swarm_board"],
+  "files": ["server.js", "extension/*.js", "!extension/t3-bridge.js", "scripts/agy-mcp.mjs", "scripts/channels.mjs", "scripts/panel.mjs", "scripts/preview.mjs", "assets/swarm_board"],
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "test": "node --test scripts/*.test.mjs extension/*.test.mjs",

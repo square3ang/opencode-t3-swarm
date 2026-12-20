@@ -35,7 +35,12 @@ export function hasFreshVerifierPass(entries, roster = {}) {
     if (isVerifierAuthor(author, member)) {
       const verdict = verifierVerdict(text);
       if (verdict === "FAIL") return false;
-      if (verdict === "PASS") return true;
+      if (verdict === "PASS") {
+        // A CLI recheck may be interrupted, blocked or return only partial evidence.
+        if (member?.threadId?.startsWith("cli:") &&
+            (member.lastWakeSeq > post.seq || member.lastError || member.state === "killed")) return false;
+        return true;
+      }
       continue;
     }
     if (["coordinator", "monitor", "narrator"].includes(member?.role || author)) continue;

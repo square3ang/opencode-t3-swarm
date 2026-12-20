@@ -75,7 +75,52 @@ Example coordinator calls, in order:
 - **User decisions:** While the coordinator has an open question, status reports `awaiting_user: true` and the stall monitor pauses. Answer or dismiss the question in OpenCode. Dismissal does not grant approval.
 - **Lifecycle:** The stall monitor nudges only the intended recipient, at most three times until worker, assignment or verification progress changes. `kill` interrupts one session. `complete` interrupts remaining members, stops the panel and removes board data by default. Pass `cleanup:false` to retain the board. OpenCode session history is retained.
 
-Boards live in `~/.local/state/opencode-t3-swarm/` by default. Set `T3_SWARM_ROOT` to an absolute directory to override it. The legacy `threadId` field in board files holds an OpenCode session ID.
+Boards live in `~/.local/state/opencode-t3-swarm/` by default. Set `T3_SWARM_ROOT` to an absolute directory to override it.
+
+## Cross-runtime swarms
+
+### OpenCode coordinates AGY
+
+Make the authenticated `agy` CLI available on the OpenCode server's `PATH`. Ask for the split explicitly:
+
+```text
+/swarm Have AGY review authentication and OpenCode review expiry. Use an AGY verifier. Report findings with evidence.
+```
+
+The coordinator can use these `swarm` calls after naming the board:
+
+```json
+{"action":"plan","tasks":["Authentication","Expiry"]}
+{"action":"add","runtime":"agy","role":"verifier","name":"review","brief":"Verify the reports independently."}
+{"action":"add","runtime":"agy","name":"auth","task_ids":[1],"brief":"Review authentication."}
+{"action":"add","name":"expiry","task_ids":[2],"brief":"Review expiry."}
+```
+
+Omitting `runtime` keeps native OpenCode sessions. A worker's `[done]` wakes the existing verifier or starts an OpenCode verifier by default. Add an AGY verifier first to select it. The plugin checks OpenCode `subagent` and `shell` permissions before launching AGY.
+
+### AGY coordinates OpenCode
+
+Use a checkout of this package and an authenticated `opencode` CLI. Register the optional stdio MCP server in AGY, specifying the checkout where workers should run:
+
+```sh
+agy mcp add t3swarm node /absolute/path/to/opencode-t3-swarm/scripts/agy-mcp.mjs /absolute/path/to/workspace
+```
+
+In AGY, ask:
+
+```text
+Use t3swarm as coordinator. Plan an auth review, assign one OpenCode worker and one AGY worker, then use swarm_wait and complete after a verifier PASS.
+```
+
+One MCP connection owns one coordinator identity. Keep that connection open for the run. The four tools above operate on the plugin's board. `swarm_wait` blocks on board changes. The returned panel URL opens in a local browser. Here `runtime:"opencode"` (default) uses `opencode run --standalone` for each worker or verifier. No OpenCode coordinator runs. The workspace argument defaults to the MCP process's working directory. Disconnecting stops active CLI jobs and the panel. A new connection starts fresh.
+
+### CLI member behavior
+
+- CLI members receive the assignment, recent visible board posts and targeted wakes. Their final response posts to **main** under their own name. Keep private details out of replies. A `[done]` or `[blocked]` worker report, `FAIL @owner` or `PASS @coordinator` verifier report goes through the same board rules. Mention peers only when they should act.
+- A new CLI worker turn reopens the track. A verifier recheck invalidates its previous PASS. Interrupted work needs a new mention after a plugin reload. When a prompt exceeds 120,000 bytes, the plugin shortens long board posts and marks them as truncated. Keep assignments and handoffs concise.
+- `status` shows `runtime`, a stable `cli:` routing ID in `threadId`, and `conversationId` after the first successful CLI response. Mentions resume that ID via `agy --conversation` or `opencode run --session`. A busy member handles pending mentions after the current turn. Failed or mismatched results report a blocker; replace a member that lacks a conversation ID.
+- Use `workspace:"inherit"` and role `worker` or `verifier`. CLI members use their own model defaults. Set `model` at add time if needed. CLI helpers, isolated worktrees and live model changes are unsupported. `kill` and `complete` terminate active CLI turns.
+- CLI permissions remain in force. Verifiers use plan mode. OpenCode tool hooks cannot enforce AGY edits or globs. Use trusted workspaces and configure permissions in each runtime. No auto-approval flags are passed. Board text and assignments go to the selected CLI and its model provider.
 
 ## Verification
 

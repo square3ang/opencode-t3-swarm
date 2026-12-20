@@ -18,6 +18,17 @@ export default Plugin.define({
       on: (name, handler) => { hooks[name] = handler; },
     });
 
+    // The MCP dispatcher owns the board and idle transitions for standalone CLI workers.
+    const cliThread = process.env.T3_SWARM_CLI_THREAD;
+    if (cliThread?.startsWith("cli:") && findMemberByThreadId(cliThread)) {
+      await ctx.session.hook("context", (event) => { delete event.tools.subagent; });
+      await ctx.tool.hook("execute.before", async (event) => {
+        const verdict = await hooks.tool_call(event, { sessionID: cliThread, cwd: ctx.location.directory });
+        if (verdict?.block) throw new Error(verdict.reason);
+      });
+      return;
+    }
+
     // The built-in general agent denies subagents. Only opted-in workers get a lead profile.
     await ctx.agent.transform((editor) => {
       editor.update("swarm-lead", (agent) => {

@@ -52,6 +52,7 @@ import {
   validateMemberName,
 } from "./store.js";
 import { checkPendingWakePosts, createWakeController } from "./wake.js";
+import { crossSessions } from "./cross.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PANEL_SCRIPT = path.resolve(__dirname, "..", "scripts", "panel.mjs");
@@ -180,13 +181,17 @@ async function ensureLivePanel(swarmId, bridge, { forcePreview = false } = {}) {
 
 export function createT3SwarmExtension({
   t3Bridge,
-  bridge = t3Bridge,
+  bridge: native = t3Bridge,
   autoPanel = true,
   autoSpawnVerifier = true,
   monitorIntervalMs = Number(process.env.T3_SWARM_MONITOR_INTERVAL_MS) || DEFAULT_MONITOR_INTERVAL_MS,
   stallTimeoutMs = Number(process.env.T3_SWARM_STALL_TIMEOUT_MS) || DEFAULT_STALL_TIMEOUT_MS,
 } = {}) {
   return function registerSwarm(host) {
+    const bridge = crossSessions(native, {
+      post: (sessionID, body, signal, reviewHead) => postTool.execute("cli", { body }, signal, undefined, { sessionID, reviewHead }),
+      idle: (sessionID) => markIdleIfMember({ resume: true }, { sessionID }),
+    });
     const panelOpeningBySwarm = new Map();
     const postTimestamps = new Map();
     const monitors = new Map();
@@ -229,7 +234,7 @@ export function createT3SwarmExtension({
         `[verify] Verify completed work reported by ${author.name} in #${triggerPost.seq}.`,
         `Active/completed worker tracks: ${tracks.join(", ") || author.name}.`,
         // No @handles below: every @name in a brief wakes that member.
-        `Read the board via \`read_board\`, inspect diffs/branches and run concrete checks. Start each report with the verdict word: FAIL (with file:line, mentioning the owning worker) or PASS (mentioning the coordinator) once all ready tracks pass; incremental notes must not start with PASS/FAIL.`,
+        `Read the board, inspect diffs/branches and run concrete checks. Start each report with the verdict word: FAIL (with file:line, mentioning the owning worker) or PASS (mentioning the coordinator) once all ready tracks pass; incremental notes must not start with PASS/FAIL.`,
       ].join("\n");
 
       // Keep the verifier's conversation when another track becomes ready.
@@ -285,6 +290,7 @@ export function createT3SwarmExtension({
           name: verifierName,
           signal,
           task: openingPrompt,
+          brief,
           title: `[swarm:${state.title}] @${verifierName} (verifier)`,
           role: "verifier",
           isolation: "shared",
@@ -391,6 +397,7 @@ export function createT3SwarmExtension({
         title: title || "Swarm",
         goal: goal || title || "",
         coordinatorThreadId: tid,
+        coordinatorRuntime: bridge.coordinatorRuntime,
         autoVerifier: autoSpawnVerifier,
       });
       ensureMonitorRunning(state.swarmId);
@@ -435,7 +442,7 @@ export function createT3SwarmExtension({
       name: "swarm",
       label: "Swarm",
       description:
-        "Manage a swarm of native OpenCode subagents: status, models, title, plan, add (persistent workers/shards), model, kill, channel, claim, panel, complete.",
+        "Manage OpenCode and AGY swarm members: status, models, title, plan, add, model, kill, channel, claim, panel, complete.",
       parameters: {
         type: "object",
         required: ["action"],
@@ -457,6 +464,7 @@ export function createT3SwarmExtension({
             description: "Plan unit ids assigned to this action:'add'.",
           },
           name: { type: "string", description: "Lowercase worker name for add or kill." },
+          runtime: { type: "string", enum: ["opencode", "agy"], description: "Runtime for add. Default opencode; agy uses AGY CLI on the shared checkout." },
           role: { type: "string", enum: ["worker", "verifier", "monitor", "narrator"] },
           brief: { type: "string", description: "Self-contained worker assignment brief for action:'add'." },
           workspace: { type: "string", enum: ["inherit", "share", "branch"], description: "'share'/'branch' = isolated OpenCode worktree; 'inherit' = shared checkout." },
@@ -494,6 +502,7 @@ export function createT3SwarmExtension({
             if (!state || member.role !== "coordinator") throw new Error("Only @coordinator may switch worker models.");
             const target = state.roster[input.name];
             if (!target?.threadId || target.role === "coordinator" || target.state === "killed") throw new Error("Select a live worker.");
+            if (target.threadId.startsWith("cli:")) throw new Error("CLI models are selected at add time.");
             const model = await bridge.switchModel(target.threadId, input, _signal);
             updateMember(swarmId, target.name, { model });
             return toolJson({ ok: true, name: target.name, model });
@@ -544,6 +553,8 @@ export function createT3SwarmExtension({
             const progress = evaluateSwarmProgress(state, entries);
             const members = Object.values(state.roster).map((m) => ({
               name: m.name,
+              runtime: m.runtime || "opencode",
+              conversationId: m.conversationId,
               role: m.role,
               owner: m.owner,
               state: m.state,
@@ -622,6 +633,8 @@ export function createT3SwarmExtension({
             if (!brief) return toolJson({ ok: false, error: "brief is required for add." }, { isError: true });
 
             const role = String(input.role || "worker");
+            const runtime = input.runtime === undefined ? "opencode" : input.runtime;
+            if (!["opencode", "agy"].includes(runtime)) throw new Error("Unknown swarm runtime.");
             const workspace = String(input.workspace || "inherit");
             if (input.n !== undefined && (!Number.isInteger(input.n) || input.n < 1)) throw new Error("n must be a positive integer.");
             const tasks = Array.isArray(input.tasks) && input.tasks.length > 0 ? input.tasks.map(String) : null;
@@ -697,11 +710,13 @@ export function createT3SwarmExtension({
                   name: workerName,
                   signal: _signal,
                   task: openingPrompt,
+                  brief: sliceText,
                   title: `[swarm:${state.title}] @${workerName} (${role})`,
-                  role, isolation, allowHelpers, target: input,
+                  role, runtime, isolation, allowHelpers, target: input,
                 });
                 const { member, briefPost } = await registerMember(swarmId, delegated, {
                   name: workerName,
+                  runtime,
                   role,
                   owner: caller.name,
                   isolation,
@@ -715,6 +730,7 @@ export function createT3SwarmExtension({
                 provisional = undefined;
                 spawned.push({
                   name: member.name,
+                  runtime,
                   role: member.role,
                   isolation: member.isolation,
                   sessionID: member.threadId,
@@ -820,11 +836,11 @@ export function createT3SwarmExtension({
     });
 
     // --- Tool 2: post_message ---
-    host.registerTool({
+    const postTool = {
       name: "post_message",
       label: "Post Board Message",
       description:
-        "Post a message to the shared swarm board and wake waiting @mentioned, @all, or @#channel members in their OpenCode sessions.",
+        "Post a message to the shared swarm board and wake waiting @mentioned, @all, or @#channel members.",
       promptSnippet:
         "Post to the shared swarm board; automatically wakes waiting @mentioned/@all/@#channel members.",
       parameters: {
@@ -861,6 +877,7 @@ export function createT3SwarmExtension({
             channel: params?.channel || "main",
             text: params?.body,
             kind: params?.kind || "message",
+            reviewHead: ctx?.reviewHead,
           }));
         } catch (err) {
           // Failed post must not consume rate-limit budget.
@@ -929,7 +946,8 @@ export function createT3SwarmExtension({
           ...(warnings.length > 0 ? { warnings } : {}),
         });
       },
-    });
+    };
+    host.registerTool(postTool);
 
     // --- Tool 3: read_board ---
     host.registerTool({
@@ -1108,6 +1126,7 @@ export function createT3SwarmExtension({
 
     // --- Lifecycle Hooks (live activity, write/glob guards, error/quota tracking, auto-waiting) ---
     host.on("session_shutdown", () => {
+      bridge.shutdown();
       for (const wait of coordinatorWaits.values()) wait.abort();
       for (const id of monitors.keys()) stopMonitor(id);
     });
@@ -1120,6 +1139,7 @@ export function createT3SwarmExtension({
       const { swarmId, member } = resolveContext(ctx);
       if (!member) return;
       if (member.role === "coordinator") {
+        bridge.stopCli(swarmId);
         stopMonitor(swarmId);
         setSwarmStatus(swarmId, "stopped");
         stopPanelProcess(swarmDirOf(swarmId));
