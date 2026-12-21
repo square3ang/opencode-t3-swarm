@@ -37,7 +37,7 @@ export function hasFreshVerifierPass(entries, roster = {}) {
       if (verdict === "FAIL") return false;
       if (verdict === "PASS") {
         // A CLI recheck may be interrupted, blocked or return only partial evidence.
-        if (member?.threadId?.startsWith("cli:") &&
+        if ((member?.threadId?.startsWith("cli:") || member?.threadId?.startsWith("thread:delegated-task:")) &&
             (member.lastWakeSeq > post.seq || member.lastError || member.state === "killed")) return false;
         return true;
       }

@@ -1,6 +1,14 @@
 # OpenCode T3 Swarm
 
-Coordinate native OpenCode V2 subagents from one session. Workers keep their own conversations, share a board and resume on mentions. OpenCode creates the child sessions, reports their results to the parent and handles interruption. No Pi installation, T3 Code service or MCP bridge is required.
+Coordinate OpenCode and AGY workers from one session. Workers keep their own conversations, share a board and resume on mentions. Standalone use does not require T3 Code.
+
+### Worker threads in T3 Code
+
+Inside local T3 Code, shared workers and verifiers appear as child threads of the coordinator. Use `workspace:"inherit"` and omit `allow_helpers`. This applies to new assignments. Existing native sessions and CLI jobs stay on their original route. OpenCode worktrees, helper-enabled leads, monitors and narrators use native sessions.
+
+Use T3-managed OpenCode (leave the external server URL empty) or AGY with T3 MCP. OpenCode uses the current session's permitted T3 tools. AGY uses its T3 MCP transport. Both check `orchestrator_capabilities` before `delegate_task`. The plugin waits via `t3_thread_wait`, reads the settled report via `task_status`, resumes via `t3_thread_send`, and cancels via `task_cancel`. Each resumed turn has a new task ID on the same thread. No worker database polling or private dispatch RPC is required.
+
+Check `status` for `thread:delegated-task:` IDs and child links. A failed T3 dispatch reports an error without launching a duplicate worker. Outside T3, the native OpenCode and standalone CLI paths remain available. Verifiers request plan mode. T3's project and workspace apply to delegated threads.
 
 ## Install
 
@@ -42,7 +50,7 @@ Use a directory, not the `server.js` file. Global configuration makes the plugin
 
 The first command gives the current session the coordinator protocol. Further goals in that session steer the same swarm. The coordinator names the swarm, records a plan and assigns independent units. The panel starts on `127.0.0.1` by default. Open the returned URL to see Overview, Board, Members, Graph and Raw. On a remote server the URL is local to that server.
 
-The board opens in the coordinator's T3 Code browser regardless of the global link preference. The plugin reads the local T3 session mapping and requests a one-minute `preview:operate` token to call `preview.open` on the loopback server. Use `/swarm panel` to reopen it. Outside T3, open the returned URL manually. Set `panel: false` to skip automatic startup.
+The board opens in the coordinator's T3 Code browser regardless of the global link preference. Native T3 sessions use `preview_open`. For legacy OpenCode previews the plugin reads the local T3 session mapping and requests a one-minute `preview:operate` token to call `preview.open` on the loopback server. Use `/swarm panel` to reopen it. Outside T3, open the returned URL manually. Set `panel: false` to skip automatic startup.
 
 While the coordinator is loaded, it checks an enabled panel every 30 seconds by default. If the server exits, it tries to restore the same URL without opening another tab. After an OpenCode restart, recovery resumes with the coordinator session. If another process took the port, the plugin opens the new URL. Completing the swarm stops the panel.
 
@@ -96,7 +104,7 @@ The coordinator can use these `swarm` calls after naming the board:
 {"action":"add","name":"expiry","task_ids":[2],"brief":"Review expiry."}
 ```
 
-Omitting `runtime` keeps native OpenCode sessions. A worker's `[done]` wakes the existing verifier or starts an OpenCode verifier by default. Add an AGY verifier first to select it. The plugin checks OpenCode `subagent` and `shell` permissions before launching AGY.
+Omitting `runtime` selects OpenCode. A worker's `[done]` wakes the existing verifier or starts an OpenCode verifier by default. Add an AGY verifier first to select it. The plugin checks OpenCode `subagent` permission and also checks `shell` before launching the standalone AGY CLI.
 
 ### AGY coordinates OpenCode
 
@@ -112,9 +120,11 @@ In AGY, ask:
 Use t3swarm as coordinator. Plan an auth review, assign one OpenCode worker and one AGY worker, then use swarm_wait and complete after a verifier PASS.
 ```
 
-One MCP connection owns one coordinator identity. Keep that connection open for the run. The four tools above operate on the plugin's board. `swarm_wait` blocks on board changes. The returned panel URL opens in a local browser. Here `runtime:"opencode"` (default) uses `opencode run --standalone` for each worker or verifier. No OpenCode coordinator runs. The workspace argument defaults to the MCP process's working directory. Disconnecting stops active CLI jobs and the panel. A new connection starts fresh.
+One MCP connection owns one coordinator identity. Keep that connection open for the run. The four tools above operate on the plugin's board. `swarm_wait` blocks on board changes. The returned panel URL opens in a local browser. Outside T3, `runtime:"opencode"` (default) uses `opencode run --standalone` for each worker or verifier. No OpenCode coordinator runs. The workspace argument defaults to the MCP process's working directory. Disconnecting stops active CLI jobs and the panel. A new connection starts fresh.
 
 ### CLI member behavior
+
+For `add`, omit `model` for CLI defaults. To select an OpenCode variant from AGY, pass one string, e.g. `"model":"provider/model#variant"`. Replace each part with the actual ID. For AGY workers use the AGY model ID alone. Omit `provider` and `variant` as separate fields. CLI members never support `allow_helpers`, regardless of model or variant.
 
 - CLI members receive the assignment, recent visible board posts and targeted wakes. Their final response posts to **main** under their own name. Keep private details out of replies. A `[done]` or `[blocked]` worker report, `FAIL @owner` or `PASS @coordinator` verifier report goes through the same board rules. Mention peers only when they should act.
 - A new CLI worker turn reopens the track. A verifier recheck invalidates its previous PASS. Interrupted work needs a new mention after a plugin reload. When a prompt exceeds 120,000 bytes, the plugin shortens long board posts and marks them as truncated. Keep assignments and handoffs concise.

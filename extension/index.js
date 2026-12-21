@@ -464,15 +464,15 @@ export function createT3SwarmExtension({
             description: "Plan unit ids assigned to this action:'add'.",
           },
           name: { type: "string", description: "Lowercase worker name for add or kill." },
-          runtime: { type: "string", enum: ["opencode", "agy"], description: "Runtime for add. Default opencode; agy uses AGY CLI on the shared checkout." },
+          runtime: { type: "string", enum: ["opencode", "agy"], description: "Default opencode. T3 creates child threads for shared workers and verifiers without helpers." },
           role: { type: "string", enum: ["worker", "verifier", "monitor", "narrator"] },
           brief: { type: "string", description: "Self-contained worker assignment brief for action:'add'." },
           workspace: { type: "string", enum: ["inherit", "share", "branch"], description: "'share'/'branch' = isolated OpenCode worktree; 'inherit' = shared checkout." },
           n: { type: "integer", minimum: 1, maximum: 8, description: "Spawn N homogeneous copies (<name>-1..<name>-N)." },
-          provider: { type: "string", description: "OpenCode provider ID from action:'models'." },
-          model: { type: "string", description: "Model ID or provider/model#variant. Leave unset to inherit." },
-          variant: { type: "string", description: "OpenCode model variant." },
-          allow_helpers: { type: "boolean", description: "Allow this worker to spawn depth-1 helpers." },
+          provider: { type: "string", description: "Native OpenCode only. Omit for CLI members." },
+          model: { type: "string", description: "OpenCode: provider/model or provider/model#variant. AGY: AGY model ID only. Omit for native inheritance or CLI defaults." },
+          variant: { type: "string", description: "Native OpenCode only. Omit for CLI members." },
+          allow_helpers: { type: "boolean", description: "Native OpenCode workers only. CLI members cannot spawn helpers with any model." },
           channels: { type: "array", items: { type: "string" }, description: "Initial subscribed channels." },
           owned_globs: { type: "array", items: { type: "string" }, description: "File globs owned on shared checkout." },
           globs: { type: "array", items: { type: "string" }, description: "File globs for action:'claim'." },
@@ -502,7 +502,7 @@ export function createT3SwarmExtension({
             if (!state || member.role !== "coordinator") throw new Error("Only @coordinator may switch worker models.");
             const target = state.roster[input.name];
             if (!target?.threadId || target.role === "coordinator" || target.state === "killed") throw new Error("Select a live worker.");
-            if (target.threadId.startsWith("cli:")) throw new Error("CLI models are selected at add time.");
+            if (target.threadId.startsWith("cli:") || target.threadId.startsWith("thread:delegated-task:")) throw new Error("CLI and T3 models are selected at add time.");
             const model = await bridge.switchModel(target.threadId, input, _signal);
             updateMember(swarmId, target.name, { model });
             return toolJson({ ok: true, name: target.name, model });
@@ -736,6 +736,7 @@ export function createT3SwarmExtension({
                   sessionID: member.threadId,
                   threadId: member.threadId,
                   taskId: member.taskId,
+                  ...(member.link && { link: member.link }),
                   directory: delegated.directory,
                   brief_seq: briefPost.seq,
                 });
@@ -766,7 +767,7 @@ export function createT3SwarmExtension({
             if (!check.ok) return toolJson(check, { isError: true });
             const target = check.target;
 
-            if (target.taskId) await bridge.cancelTask(target.taskId);
+            if (target.taskId) await bridge.cancelTask(target.taskId, target.threadId);
             updateMember(swarmId, target.name, { state: "killed", activity: "" });
             appendPost(swarmId, { from: caller.name, text: `Killed @${target.name}.`, kind: "status" });
             return toolJson({ ok: true, killed: target.name });
@@ -788,7 +789,7 @@ export function createT3SwarmExtension({
             for (const m of Object.values(state.roster)) {
               if (m.role === "coordinator" || m.state === "killed") continue;
               if (m.taskId) {
-                await bridge.cancelTask(m.taskId);
+                await bridge.cancelTask(m.taskId, m.threadId);
                 cancelled.push(m.name);
               }
               updateMember(swarmId, m.name, { state: "killed" });

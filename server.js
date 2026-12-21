@@ -9,8 +9,9 @@ export default Plugin.define({
   async setup(ctx) {
     const tools = [];
     const hooks = {};
+    const bridge = openCodeSessions(ctx);
     createT3SwarmExtension({
-      bridge: openCodeSessions(ctx),
+      bridge,
       autoPanel: ctx.options.panel !== false,
       autoSpawnVerifier: ctx.options.autoVerifier !== false,
     })({
@@ -47,6 +48,7 @@ export default Plugin.define({
           options: { codemode: false },
           async execute(input, call) {
             call.signal.throwIfAborted();
+            bridge.bindCall(call);
             const result = await tool.execute(call.id, input, call.signal, undefined, call);
             return { content: result.content };
           },
@@ -109,7 +111,10 @@ export default Plugin.define({
       for await (const { type, data, location } of events) {
         if (location && location.directory !== ctx.location.directory) continue;
         try {
-          if (type === "session.deleted") await hooks.session_deleted({}, data);
+          if (type === "session.deleted") {
+            bridge.releaseCall(data.sessionID);
+            await hooks.session_deleted({}, data);
+          }
           else if (type === "session.execution.started") await hooks.agent_start({}, data);
           else {
             if (type === "session.execution.failed") {

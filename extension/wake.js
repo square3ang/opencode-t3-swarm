@@ -97,7 +97,7 @@ export function createWakeController({ t3Bridge, bridge = t3Bridge, onCoordinato
     }
 
     const lastSeq = posts.length > 0 ? posts[posts.length - 1].seq : triggerPost?.seq || effectiveWakeSeq;
-    const cli = member.threadId?.startsWith("cli:");
+    const cli = (member.threadId?.startsWith("cli:") || member.threadId?.startsWith("thread:delegated-task:"));
     const feed = cli ? "" : posts
       .map((p) => `[#${p.seq} #${channelOf(p)}] @${p.agent}:\n${p.text}`)
       .join("\n\n");

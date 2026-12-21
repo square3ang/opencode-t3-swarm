@@ -99,7 +99,7 @@ function cliPrompt(member, state, entries, task, wakePosts) {
 export function crossSessions(native, { post, idle }) {
   const owner = {};
   const remote = native.coordinatorRuntime === "agy";
-  function launch(threadId, task, wakePosts = []) {
+  function launch(threadId, task, wakePosts = [], initial) {
     const { swarmId, member } = findMemberByThreadId(threadId) || {};
     if (!member || member.state === "killed" || active.has(threadId)) throw new Error("CLI member unavailable.");
     const { entries, state } = readPosts(swarmId, { viewerName: member.name, tail: 50, advanceCursor: false });
@@ -107,12 +107,29 @@ export function crossSessions(native, { post, idle }) {
     if (Buffer.byteLength(prompt) > 120000) throw new Error("CLI prompt too long; shorten the assignment or board posts.");
     const controller = new AbortController();
     const { signal } = controller;
+    const delegated = threadId.startsWith("thread:delegated-task:");
     const job = { owner, swarmId, controller };
+    if (delegated) {
+      job.admission = (async () => {
+        const bridge = initial?.bridge ?? await native.t3For(state.coordinatorThreadId);
+        if (!bridge) throw new Error("Missing T3 coordinator connection.");
+        const result = initial?.result ?? await bridge.sendThread(threadId, prompt, { mode: "queue" });
+        if (!result.taskId || (result.threadId && result.threadId !== threadId)) throw new Error("Invalid T3 task response.");
+        updateMember(swarmId, member.name, { taskId: result.taskId, link: result.link || member.link });
+        return { bridge, taskId: result.taskId, runId: result.raw.childRunId ?? result.raw.runId };
+      })();
+      job.stop = async () => {
+        const { bridge, taskId } = await job.admission;
+        await bridge.cancelTask(taskId);
+      };
+    }
     active.set(threadId, job);
     const update = patch => updateMember(swarmId, member.name, patch);
     async function run() {
       try {
-        const { id, text } = await turn(member, prompt, signal);
+        const { id, text } = delegated
+          ? await job.admission.then(({ bridge, taskId, runId }) => bridge.result(threadId, taskId, runId, signal))
+          : await turn(member, prompt, signal);
         if (signal.aborted) return;
         update({ conversationId: id });
         if (member.role === "worker" && !["done", "blocked"].includes(trackMarker(text))) {
@@ -121,7 +138,7 @@ export function crossSessions(native, { post, idle }) {
         if (member.role === "verifier" && !verifierVerdict(text) && !/^OK\b/.test(text)) {
           throw new Error("Expected PASS, FAIL or OK");
         }
-        const result = await post(threadId, text, signal, state.nextSeq);
+        const result = await post(threadId, text, signal, initial?.head ?? state.nextSeq);
         if (result.isError) throw new Error(result.details.error);
       } catch (error) {
         if (signal.aborted) return;
@@ -138,13 +155,48 @@ export function crossSessions(native, { post, idle }) {
     ...native,
     async delegateTask(input) {
       const { runtime = "opencode", role, target = {}, parentID, signal } = input;
-      if (!remote && runtime === "opencode") return native.delegateTask(input);
-      if (!["worker", "verifier"].includes(role) || (target.workspace && target.workspace !== "inherit") ||
-          target.allow_helpers || target.provider || target.variant) {
-        throw new Error("CLI supports shared workers/verifiers only. Use model alone, no helpers.");
+      const local = !remote && runtime === "opencode";
+      const eligible = ["worker", "verifier"].includes(role) && !target.allow_helpers && input.isolation !== "worktree";
+      const parent = eligible && await native.t3For?.(parentID);
+      if (local && !parent) return native.delegateTask(input);
+      if (!["worker", "verifier"].includes(role) || (target.workspace && target.workspace !== "inherit")) {
+        throw new Error('CLI members require role "worker" or "verifier" and workspace "inherit".');
+      }
+      if (!local && (target.provider || target.variant || target.allow_helpers)) {
+        const errors = [];
+        if (target.provider || target.variant) errors.push(runtime === "opencode"
+          ? 'Omit provider and variant. Use model:"provider/model" or model:"provider/model#variant".'
+          : 'Omit provider and variant. Use only the AGY model ID in model.');
+        if (target.allow_helpers) errors.push("Omit allow_helpers. CLI members cannot spawn helpers with any model.");
+        throw new Error(errors.join(" "));
       }
       if (target.model !== undefined && !/^[a-zA-Z0-9][\w./:#-]*$/.test(target.model)) throw new Error("Invalid CLI model.");
-      if (!remote) await native.authorizeAgy(parentID, signal);
+      if (!remote && !local) await native.authorizeAgy(parentID, signal, !parent);
+      if (parent) {
+        const model = local ? await native.authorizeT3(parentID, target, signal) : target.model;
+        const { swarmId } = findMemberByThreadId(parentID);
+        const { state, entries } = readPosts(swarmId, { viewerName: "coordinator", tail: 50, advanceCursor: false });
+        const member = { name: input.name, role, ownedGlobs: target.owned_globs || [] };
+        const prompt = cliPrompt(member, state, entries.filter(p => p.channel === "main"), `Assignment: ${input.brief}`, []);
+        signal?.throwIfAborted();
+        const [slug, variant, ...extra] = (model || "").split("#");
+        if (extra.length || variant === "" || (variant && (!slug || runtime === "agy"))) throw new Error("Invalid T3 model or variant.");
+        const result = await parent.delegateTask({ task: prompt, title: input.title,
+          target: { driverKind: runtime === "agy" ? "antigravity" : "opencode",
+            ...(slug && { model: slug }), ...(variant && variant !== "default" && { options: { variant } }) },
+          ...(role === "verifier" && { interactionMode: "plan", role: "review" }),
+        });
+        const threadId = result.childThreadId;
+        if (!result.taskId || !threadId.startsWith("thread:delegated-task:")) {
+          if (result.taskId) await parent.cancelTask(result.taskId);
+          throw new Error("T3 returned no delegated child thread or task ID.");
+        }
+        return {
+          ...result, directory: native.directory, model,
+          start() { signal?.throwIfAborted(); launch(threadId, "", [], { bridge: parent, result, head: state.nextSeq }); },
+          discard: () => parent.cancelTask(result.taskId),
+        };
+      }
       signal?.throwIfAborted();
       const threadId = `cli:${randomUUID()}`;
       return {
@@ -155,23 +207,32 @@ export function crossSessions(native, { post, idle }) {
       };
     },
     sendThread(id, text, posts) {
-      if (!id.startsWith("cli:")) return native.sendThread(id, text);
-      if (!findMemberByThreadId(id)?.member.conversationId) throw new Error("No conversation to resume; replace this member.");
+      if (!id.startsWith("cli:") && !id.startsWith("thread:delegated-task:")) return native.sendThread(id, text);
+      if (id.startsWith("cli:") && !findMemberByThreadId(id)?.member.conversationId) throw new Error("No conversation to resume; replace this member.");
       launch(id, `Continue your assignment. New board posts: ${posts.map(p => `#${p.seq}`).join(", ")}. ${text}`, posts);
     },
-    cancelTask(id) {
-      if (!id.startsWith("cli:")) return native.cancelTask(id);
+    async cancelTask(taskId, id = taskId) {
+      if (!id.startsWith("cli:") && !id.startsWith("thread:delegated-task:")) return native.cancelTask(taskId);
       const job = active.get(id);
+      if (!job && id.startsWith("thread:delegated-task:")) {
+        const { state, member } = findMemberByThreadId(id) || {};
+        if (!member || (member.state !== "working" && !member.lastError)) return;
+        const bridge = await native.t3For(state.coordinatorThreadId);
+        if (!bridge) throw new Error("Missing T3 coordinator connection.");
+        return bridge.cancelTask(taskId);
+      }
+      if (job?.stop) await job.stop();
       job?.controller.abort();
-      return job?.done;
+      if (!job?.stop) await job?.done;
     },
     stopCli(swarmId) {
-      for (const job of active.values()) if (job.swarmId === swarmId) job.controller.abort();
+      for (const job of active.values()) if (job.swarmId === swarmId) { job.controller.abort(); job.stop?.().catch(console.error); }
     },
     shutdown() {
       for (const [id, job] of active) {
         if (job.owner !== owner) continue;
         job.controller.abort();
+        job.stop?.().catch(console.error);
         const member = findMemberByThreadId(id)?.member;
         if (member?.state === "working") {
           updateMember(job.swarmId, member.name, { state: "stopped", lastError: "CLI host stopped during turn" });

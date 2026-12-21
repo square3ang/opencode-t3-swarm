@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createInterface } from "node:readline";
+import { createT3Bridge } from "../extension/t3-bridge.js";
 import { createT3SwarmExtension } from "../extension/index.js";
 
 // AGY may inherit the coordinator's MCP configuration in headless worker sessions.
@@ -11,17 +12,33 @@ const directory = fs.realpathSync(process.argv[2] || process.cwd());
 if (!fs.statSync(directory).isDirectory()) throw new Error("Expected a workspace directory.");
 const sessionID = `agy:${randomUUID()}`;
 const tools = new Map();
+const t3 = createT3Bridge();
 const hooks = {};
 const pending = new Map();
 createT3SwarmExtension({
   bridge: {
     coordinatorRuntime: "agy", directory,
+    ...(process.env.T3CODE_THREAD_ID && t3.isAvailable() && { openPreviewPort: port => t3.openPreviewPort(port) }),
+    t3For: () => process.env.T3CODE_THREAD_ID && t3.isAvailable() ? t3 : null,
     async getCapabilities() { return { runtimes: ["opencode", "agy"], models: "CLI defaults or specify model on add" }; },
   },
 })({
   registerTool(tool) { tools.set(tool.name, tool); },
   on(name, handler) { hooks[name] = handler; },
 });
+
+const modelGuide = 'Omit model for CLI defaults. For OpenCode use model:"provider/model" or model:"provider/model#variant". For AGY use its model ID only.';
+
+function toolSchema({ name, parameters }) {
+  const schema = { ...parameters, additionalProperties: false };
+  if (name !== "swarm") return schema;
+  // Keep accepting older clients' fields so they receive specific migration errors.
+  const { provider, variant, allow_helpers, ...properties } = parameters.properties;
+  properties.model = { type: "string", description: modelGuide };
+  properties.workspace = { type: "string", enum: ["inherit"] };
+  properties.role = { type: "string", enum: ["worker", "verifier"] };
+  return { ...schema, properties };
+}
 
 function valid(schema, value) {
   if (schema.enum && !schema.enum.includes(value)) return false;
@@ -55,12 +72,12 @@ async function handle(line) {
     protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].includes(params?.protocolVersion)
       ? params.protocolVersion : "2025-06-18",
     capabilities: { tools: {} }, serverInfo: { name: "opencode-t3-swarm", version: "2.3.0" },
-    instructions: `You are the sole coordinator in ${directory}. Use swarm title and plan, then add shared workers (default opencode; runtime agy optional). Use swarm_wait, never poll. Read reports, resolve blockers and complete after verified PASS. Use kill or complete to cancel.`,
+    instructions: `You are the sole coordinator in ${directory}. Use swarm title and plan, then add shared workers (default opencode; runtime agy optional). ${modelGuide} Never pass provider, variant or allow_helpers. CLI members cannot spawn helpers with any model. Use swarm_wait, never poll. Read reports, resolve blockers and complete after verified PASS. Use kill or complete to cancel.`,
   } });
   if (method === "ping") return reply(id, { result: {} });
   if (method === "tools/list") return reply(id, { result: {
-    tools: Array.from(tools.values(), ({ name, description, parameters }) =>
-      ({ name, description, inputSchema: { ...parameters, additionalProperties: false } })),
+    tools: Array.from(tools.values(), tool =>
+      ({ name: tool.name, description: tool.description, inputSchema: toolSchema(tool) })),
   } });
   if (method !== "tools/call") return reply(id, { error: { code: -32601, message: "Method not found" } });
   const tool = tools.get(params?.name);

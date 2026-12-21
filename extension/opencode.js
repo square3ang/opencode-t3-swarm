@@ -1,3 +1,5 @@
+import { Effect } from "effect";
+import { createT3Bridge, extractMcpPayload } from "./t3-bridge.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -27,6 +29,8 @@ function modelName(model) {
 
 export function openCodeSessions(ctx) {
   const { session } = ctx;
+  const calls = new Map();
+  const bridges = new Map();
   async function resolveModel(input, current, signal) {
     const model = selectedModel(input, current.model);
     if (model === current.model) return model;
@@ -41,12 +45,46 @@ export function openCodeSessions(ctx) {
 
   return {
     directory: ctx.location.directory,
-    async authorizeAgy(sessionID, signal) {
+    bindCall(call) {
+      if (call.tool?.call) calls.set(call.sessionID, call.tool);
+    },
+    releaseCall(id) {
+      calls.delete(id);
+      bridges.delete(id);
+    },
+    async t3For(id) {
+      if (!calls.has(id)) return null;
+      if (bridges.has(id)) return bridges.get(id);
+      // A shared server can list many T3 namespaces. Only the session's own allow rule is authoritative.
+      const { permissions = [] } = await session.get({ sessionID: id });
+      const matches = permissions.filter(r => r.effect === "allow" && /^t3-code-[a-f0-9]{16}_\*$/.test(r.action));
+      if (!matches.length) return null;
+      if (matches.length !== 1) throw new Error("Ambiguous T3 thread permissions.");
+      const prefix = matches[0].action.slice(0, -1);
+      const bridge = createT3Bridge({ invoke: async (name, input, { signal }) => {
+        const tool = calls.get(id);
+        if (!tool) throw new Error("T3 coordinator is no longer available.");
+        const call = tool.call(prefix + name, input);
+        const result = await (Effect.isEffect(call) ? Effect.runPromise(call, { signal }) : call);
+        return result.output ?? extractMcpPayload(result);
+      } });
+      bridges.set(id, bridge);
+      return bridge;
+    },
+    async authorizeT3(sessionID, target, signal) {
+      await ctx.permission.assert({ sessionID, action: "subagent", resources: ["general"] }, { signal });
+      const parent = await session.get({ sessionID }, { signal });
+      const model = await resolveModel(target, parent, signal);
+      return model && modelName(model);
+    },
+    async authorizeAgy(sessionID, signal, cli = true) {
       await ctx.permission.assert({ sessionID, action: "subagent", resources: ["agy"] }, { signal });
-      await ctx.permission.assert({ sessionID, action: "shell", resources: ["agy --no-server --print"] }, { signal });
+      if (cli) await ctx.permission.assert({ sessionID, action: "shell", resources: ["agy --no-server --print"] }, { signal });
     },
     async openPreviewPort(port, sessionID) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid board port.");
+      const t3 = await this.t3For(sessionID);
+      if (t3) return t3.openPreviewPort(port);
       await run("node", [preview, sessionID, String(port)], { timeout: 12000 });
     },
 

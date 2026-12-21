@@ -1,7 +1,7 @@
 // T3 Code MCP bridge supporting both:
 // 1. Streamable HTTP MCP (`T3_MCP_URL` + `T3_MCP_BEARER_TOKEN`, used by Pi inside T3 Code)
 // 2. ACP CLI fallback (`T3_ACP_MCP_NODE` / `acp-mcp-call`)
-// Lets the Pi extension invoke T3 Code native orchestration tools programmatically
+// Lets the swarm invoke T3 Code native orchestration tools programmatically
 // (orchestrator_capabilities, delegate_task, t3_thread_send, task_cancel, t3_thread_read, preview_open).
 
 import { execFile } from "node:child_process";
@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 
-function extractMcpPayload(raw) {
+export function extractMcpPayload(raw) {
   let parsed = raw;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
@@ -128,7 +128,7 @@ function getHttpMcpClient(endpoint, token) {
           {
             protocolVersion: MCP_PROTOCOL_VERSION,
             capabilities: {},
-            clientInfo: { name: "pi-t3-swarm", version: "2.0.1" },
+            clientInfo: { name: "opencode-t3-swarm", version: "2.3.0" },
           },
           timeoutMs,
         );
@@ -160,7 +160,7 @@ function getHttpMcpClient(endpoint, token) {
   return client;
 }
 
-export async function invokeT3Mcp(toolName, args = {}, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export async function invokeT3Mcp(toolName, args = {}, { env = process.env, timeoutMs = DEFAULT_TIMEOUT_MS, signal } = {}) {
   const mcpUrl = env.T3_MCP_URL;
   const mcpToken = env.T3_MCP_BEARER_TOKEN;
   if (mcpUrl && mcpToken) {
@@ -184,8 +184,11 @@ export async function invokeT3Mcp(toolName, args = {}, { env = process.env, time
   ];
   const { stdout } = await execFileAsync(nodeBin, cliArgs, {
     env: { ...env, ELECTRON_RUN_AS_NODE: "1" },
-    timeout: timeoutMs,
+    signal, timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
+  }).catch(error => {
+    // execFile's message contains the full assignment, including private board posts.
+    throw new Error(`T3 ${toolName} failed (${error.code ?? "transport error"}).`);
   });
   return extractMcpPayload(stdout);
 }
@@ -204,12 +207,20 @@ export function createT3Bridge({ invoke = invokeT3Mcp, env = process.env } = {})
 
     async getCapabilities({ refresh = false } = {}) {
       if (cachedCapabilities && !refresh) return cachedCapabilities;
-      const res = await invoke("orchestrator_capabilities", {}, { env });
-      cachedCapabilities = res;
-      return res;
+      cachedCapabilities = invoke("orchestrator_capabilities", {}, { env }).catch(error => {
+        cachedCapabilities = null;
+        throw error;
+      });
+      return cachedCapabilities;
     },
 
     async delegateTask({ task, title, role, isolation = "shared", target, mode = "async", runtimeMode, interactionMode }) {
+      const caps = await this.getCapabilities();
+      if (caps.providers && target?.driverKind && !caps.providers.some(provider =>
+        provider.driverKind === target.driverKind && provider.canRunChildTask &&
+        (provider.providerInstanceId === caps.inheritedProviderInstanceId || provider.canRunCrossProviderChildTask))) {
+        throw new Error(`T3 cannot delegate to ${target.driverKind} from this thread.`);
+      }
       const payload = {
         task,
         mode,
@@ -245,6 +256,24 @@ export function createT3Bridge({ invoke = invokeT3Mcp, env = process.env } = {})
         link: typeof res.link === "string" ? res.link : "",
         raw: res,
       };
+    },
+
+    async result(threadId, taskId, runId, signal) {
+      if (!taskId) throw new Error("T3 did not return a task ID.");
+      // Block on the T3 run. Only read task_status after settlement, never to poll progress.
+      for (;;) {
+        signal.throwIfAborted();
+        const wait = await invoke("t3_thread_wait", {
+          threadId, ...(runId && { runId }), timeoutMs: 40000, untilDelegatedWorkSettled: true,
+        }, { env, signal });
+        if (wait.timedOut) continue;
+        if (wait.status === "waiting") throw new Error("T3 child needs input or approval.");
+        if (wait.status !== "completed") throw new Error(`T3 turn ${wait.status}`);
+        const result = await invoke("task_status", { taskId }, { env, signal });
+        if (result.childThreadId !== threadId || result.status !== "completed" || !result.summary?.trim() ||
+            (runId && result.childRunId && result.childRunId !== runId)) throw new Error("Missing or mismatched T3 result.");
+        return { id: threadId, text: result.summary.trim() };
+      }
     },
 
     async cancelTask(taskId, reason = "Killed from swarm") {

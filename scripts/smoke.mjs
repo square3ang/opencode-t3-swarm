@@ -28,7 +28,12 @@ const model = http.createServer(async (request, response) => {
   const calls = [];
   const delivery = received("Test final delivery.");
   const standalone = received("Shared checkout. Assigned paths:");
-  if (received("You are @pilot (role: worker")) {
+  if (received("Native T3 transport check.")) {
+    calls.push(["swarm", { action: "title", title: "T3 fixture", panel: false }],
+      ["swarm", { action: "add", name: "dev", brief: "Inspect offline" }], ["swarm_wait", {}]);
+    if (!results.some(r => r.content.includes("PASS @coordinator"))) calls.push(["swarm_wait", {}]);
+    calls.push(["swarm", { action: "complete", cleanup: false }]);
+  } else if (received("You are @pilot (role: worker")) {
     await delay(250);
     calls.push(["post_message", { body: "[done] Reviewed" }]);
   } else if (delivery) {
@@ -96,6 +101,7 @@ const config = path.join(root, "config", "opencode");
 fs.mkdirSync(config, { recursive: true });
 fs.writeFileSync(path.join(config, "opencode.json"), JSON.stringify({
   plugins: [{ package: path.resolve(import.meta.dirname, ".."), options: { panel: false } }],
+  mcp: { servers: { "t3-code-1234567890abcdef": { type: "local", command: [process.execPath, path.join(root, "fake.mjs")] } } },
   providers: {
     fixture: {
       name: "Fixture", env: ["FIXTURE_KEY"], package: "@opencode/ai/providers/openai-compatible",
@@ -109,6 +115,23 @@ fs.writeFileSync(path.join(config, "opencode.json"), JSON.stringify({
   model: "fixture/fixture",
 }));
 fs.mkdirSync(path.join(root, "project"));
+// The real OpenCode runtime must expose MCP tools to nested plugin calls.
+fs.writeFileSync(path.join(root, "fake.mjs"), `
+import { createInterface } from "node:readline";
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (id == null) continue;
+  const review = params?.arguments?.role === "review" || params?.arguments?.taskId?.endsWith("review");
+  const key = review ? "review" : "dev";
+  const data = { parentThreadId: "parent", childThreadId: "thread:delegated-task:" + key,
+    taskId: "node:delegated-task:" + key, summary: review ? "PASS @coordinator checked" : "[done] @coordinator checked",
+    status: "completed", workState: "result_available", timedOut: false };
+  const result = method === "initialize" ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "mock", version: "1" } }
+    : method === "tools/list" ? { tools: ["orchestrator_capabilities", "delegate_task", "task_status", "t3_thread_wait", "task_cancel"]
+      .map(name => ({ name, inputSchema: { type: "object", additionalProperties: true } })) }
+    : { content: [{ type: "text", text: JSON.stringify(data) }] };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}`);
 // Record desktop launches without opening a browser during tests.
 const launches = [];
 const t3 = path.join(root, ".t3");
@@ -257,6 +280,17 @@ try {
     m.content.filter((part) => part.type === "text").map((part) => part.text));
   assert.deepEqual(replies, ["Review delivered."], "the first execution must end with the final report only");
   assert.equal(fs.existsSync(panelPort), false, "completed boards must stay stopped");
+  const native = await api("session", { title: "T3", model: { providerID: "fixture", id: "fixture" },
+    permissions: [{ action: "t3-code-1234567890abcdef_*", resource: "*", effect: "allow" }] });
+  await api(`session/${native.id}/command`, { name: "swarm", text: "Native T3 transport check." });
+  const nativeBoard = await until(() => JSON.parse(fs.readFileSync(path.join(board, "threads.json")))[native.id]?.swarmId);
+  const result = await until(() => {
+    const state = JSON.parse(fs.readFileSync(path.join(board, nativeBoard, "state.json")));
+    return state.status === "completed" && state;
+  });
+  assert.equal(result.roster.dev.threadId, "thread:delegated-task:dev");
+  assert.equal(result.roster.verifier.taskId, "node:delegated-task:review");
+  assert.ok(reports.some(r => r.includes("PASS @coordinator checked")));
   const mcp = spawn(process.execPath, [path.resolve(import.meta.dirname, "agy-mcp.mjs")], offline);
   try {
     const lines = createInterface({ input: mcp.stdout })[Symbol.asyncIterator]();

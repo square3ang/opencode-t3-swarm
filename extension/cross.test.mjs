@@ -13,9 +13,15 @@ import { appendPost, getSwarm, readBoardEntries } from "./store.js";
 function fixture(t) {
   const root = fs.mkdtempSync(path.resolve(".smoke-"));
   const before = { ...process.env };
+  delete process.env.T3CODE_THREAD_ID;
+  process.env.T3CODE_HOME = root;
   process.env.T3_SWARM_ROOT = path.join(root, "board");
   process.env.PATH = `${root}:${before.PATH}`;
   t.after(() => {
+    for (const key of ["T3CODE_THREAD_ID", "T3CODE_HOME"]) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
     if (before.T3_SWARM_ROOT) process.env.T3_SWARM_ROOT = before.T3_SWARM_ROOT;
     else delete process.env.T3_SWARM_ROOT;
     process.env.PATH = before.PATH;
@@ -221,13 +227,22 @@ test("AGY stdio coordinator dispatches and resumes OpenCode CLI, auto-verifies, 
     return JSON.parse(result.content[0].text);
   }
   assert.match((await rpc("initialize", {})).result.instructions, /sole coordinator/);
-  assert.equal((await rpc("tools/list")).result.tools.length, 4);
+  const tools = (await rpc("tools/list")).result.tools;
+  assert.equal(tools.length, 4);
+  const fields = tools.find(tool => tool.name === "swarm").inputSchema.properties;
+  for (const key of ["provider", "variant", "allow_helpers"]) assert.ok(!(key in fields));
+  assert.match(fields.model.description, /provider\/model#variant/);
   assert.equal((await rpc("tools/call", { name: "swarm", arguments: { action: "add", runtime: "bad" } })).error.code, -32602);
   const { swarm_id: board } = await run("swarm", { action: "title", title: "agy", panel: false });
-  await run("swarm", { action: "add", name: "dev", brief: "inspect" });
+  const dev = { action: "add", name: "dev", brief: "inspect" };
+  const rejected = await rpc("tools/call", { name: "swarm", arguments: { ...dev, variant: "high" } });
+  assert.match(rejected.result.content[0].text, /provider\/model#variant/);
+  assert.doesNotMatch(rejected.result.content[0].text, /helpers/);
+  await run("swarm", { ...dev, model: "demo/chat#high" });
   assert.equal((await run("swarm_wait", {})).status, "messages_ready");
   const verified = () => getSwarm(board).roster.verifier?.state === "waiting" && readBoardEntries(board).at(-1).text.startsWith("PASS");
   await until(verified);
+  assert.ok(calls()[0].args.includes("demo/chat#high"));
   assert.equal(getSwarm(board).roster.coordinator.runtime, "agy");
   assert.ok((await run("swarm", { action: "status" })).ready_to_complete);
   await run("post_message", { body: "@dev check again" });
