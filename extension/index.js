@@ -195,6 +195,7 @@ export function createT3SwarmExtension({
     const panelOpeningBySwarm = new Map();
     const postTimestamps = new Map();
     const monitors = new Map();
+    const boardWatchers = new Map();
     const spawning = new Set();
     const coordinatorWaits = new Map();
     const lastIdleReminder = new Map();
@@ -360,6 +361,26 @@ export function createT3SwarmExtension({
 
     function ensureMonitorRunning(swarmId) {
       if (monitors.has(swarmId)) return;
+      // Only the coordinator owns the transports for waking idle siblings across processes.
+      let head = getSwarm(swarmId).nextSeq - 1;
+      const watcher = fs.watch(swarmDirOf(swarmId), { persistent: false }, (_, file) => {
+        if (file && file !== "state.json") return;
+        try {
+          const state = getSwarm(swarmId);
+          if (state.status !== "running" || state.nextSeq <= head + 1) return;
+          const previous = head;
+          head = state.nextSeq - 1;
+          for (const entry of readBoardEntries(swarmId)) {
+            if (entry.seq > previous && entry.seq <= head && entry.workerPost) {
+              void wakeController.notifyAfterPost(swarmId, state, entry).catch(err => console.error("Worker handoff:", err.message));
+            }
+          }
+        } catch (error) {
+          if (error.code !== "ENOENT") console.error("Worker board:", error.message);
+        }
+      });
+      watcher.on("error", err => console.error("Worker board:", err.message));
+      boardWatchers.set(swarmId, watcher);
       const checkPanel = () => {
         const dir = swarmDirOf(swarmId);
         if (!fs.existsSync(path.join(dir, "panel.last-port")) && !fs.existsSync(path.join(dir, "panel.port"))) return;
@@ -380,6 +401,8 @@ export function createT3SwarmExtension({
 
     function stopMonitor(swarmId) {
       lastIdleReminder.delete(swarmId);
+      boardWatchers.get(swarmId)?.close();
+      boardWatchers.delete(swarmId);
       monitors.get(swarmId)?.stop();
       monitors.delete(swarmId);
       panelOpeningBySwarm.delete(swarmId);
@@ -487,6 +510,7 @@ export function createT3SwarmExtension({
         },
       },
       async execute(_callId, params, _signal, _onUpdate, ctx) {
+        if (ctx?.workerPost) return toolJson({ ok: false, error: "Cross workers cannot manage a swarm." }, { isError: true });
         const input = params || {};
         const action = String(input.action || "");
         let provisional;
@@ -879,12 +903,15 @@ export function createT3SwarmExtension({
             text: params?.body,
             kind: params?.kind || "message",
             reviewHead: ctx?.reviewHead,
+            workerPost: ctx?.workerPost,
           }));
         } catch (err) {
           // Failed post must not consume rate-limit budget.
           if (recent[recent.length - 1] === now) recent.pop();
           return toolJson({ ok: false, error: err instanceof Error ? err.message : String(err) }, { isError: true });
         }
+
+        if (ctx?.workerPost) return toolJson({ ok: true, seq: entry.seq, channel: entry.channel, mentions: entry.mentions });
 
         // Post is committed: later failures become warnings, never ok:false (would invite duplicate retries).
         const warnings = [];
@@ -1103,6 +1130,8 @@ export function createT3SwarmExtension({
           }
         }
 
+        if (ctx?.workerPost) return toolJson({ ok: true, status: "no_new_messages",
+          next: "Continue working or return your final reply. Do not poll." });
         const head = state.nextSeq - 1;
         updateMember(swarmId, member.name, {
           state: "waiting",

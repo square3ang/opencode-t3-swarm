@@ -2,7 +2,7 @@ import { Plugin } from "@opencode/plugin";
 import { createT3SwarmExtension } from "./extension/index.js";
 import { openCodeSessions } from "./extension/opencode.js";
 import { COORDINATOR_PROTOCOL } from "./extension/prompts.js";
-import { findMemberByThreadId } from "./extension/store.js";
+import { delegatedThreadFor, findMemberByThreadId } from "./extension/store.js";
 
 export default Plugin.define({
   id: "opencode-t3-swarm",
@@ -19,15 +19,15 @@ export default Plugin.define({
       on: (name, handler) => { hooks[name] = handler; },
     });
 
-    // The MCP dispatcher owns the board and idle transitions for standalone CLI workers.
     const cliThread = process.env.T3_SWARM_CLI_THREAD;
-    if (cliThread?.startsWith("cli:") && findMemberByThreadId(cliThread)) {
-      await ctx.session.hook("context", (event) => { delete event.tools.subagent; });
-      await ctx.tool.hook("execute.before", async (event) => {
-        const verdict = await hooks.tool_call(event, { sessionID: cliThread, cwd: ctx.location.directory });
-        if (verdict?.block) throw new Error(verdict.reason);
-      });
-      return;
+    const workerThreads = new Map();
+    async function workerThread(sessionID, refresh = false) {
+      if (cliThread?.startsWith("cli:")) return cliThread;
+      if (refresh || !workerThreads.has(sessionID)) {
+        const { permissions } = await ctx.session.get({ sessionID });
+        workerThreads.set(sessionID, delegatedThreadFor(permissions));
+      }
+      return workerThreads.get(sessionID);
     }
 
     // The built-in general agent denies subagents. Only opted-in workers get a lead profile.
@@ -48,8 +48,10 @@ export default Plugin.define({
           options: { codemode: false },
           async execute(input, call) {
             call.signal.throwIfAborted();
-            bridge.bindCall(call);
-            const result = await tool.execute(call.id, input, call.signal, undefined, call);
+            const worker = await workerThread(call.sessionID, !workerThreads.get(call.sessionID));
+            if (!worker) bridge.bindCall(call);
+            const result = await tool.execute(call.id, input, call.signal, undefined,
+              worker ? { sessionID: worker, workerPost: true } : call);
             return { content: result.content };
           },
         });
@@ -86,6 +88,13 @@ export default Plugin.define({
     });
 
     await ctx.session.hook("context", async (event) => {
+      const worker = await workerThread(event.sessionID, true);
+      if (worker) {
+        delete event.tools.subagent;
+        delete event.tools.swarm;
+        event.system.push({ type: "text", text: "Use read_board, post_message and swarm_wait for the shared board. Send progress and @peer handoffs directly. Return final reports only in your final reply." });
+        return;
+      }
       const text = await hooks.before_agent_start(event, event);
       if (!text) return;
       event.system.push({ type: "text", text });
@@ -94,7 +103,7 @@ export default Plugin.define({
     await ctx.session.hook("prompt", hooks.prompt);
     await ctx.session.hook("experimental.idle", (event) => hooks.agent_end({ resume: true }, event));
     await ctx.tool.hook("execute.before", async (event) => {
-      const verdict = await hooks.tool_call(event, { sessionID: event.sessionID, cwd: ctx.location.directory });
+      const verdict = await hooks.tool_call(event, { sessionID: await workerThread(event.sessionID) || event.sessionID, cwd: ctx.location.directory });
       if (verdict?.block) throw new Error(verdict.reason);
     });
     await ctx.tool.hook("execute.after", async (event) => {
@@ -112,6 +121,7 @@ export default Plugin.define({
         if (location && location.directory !== ctx.location.directory) continue;
         try {
           if (type === "session.deleted") {
+            workerThreads.delete(data.sessionID);
             bridge.releaseCall(data.sessionID);
             await hooks.session_deleted({}, data);
           }

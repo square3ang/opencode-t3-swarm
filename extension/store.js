@@ -236,6 +236,18 @@ function removeSwarmFromIndex(swarmId) {
   });
 }
 
+// T3 names each OpenCode MCP namespace after the SHA-256 prefix of its thread ID.
+export function delegatedThreadFor(permissions = []) {
+  const rules = permissions.filter(r => r.effect === "allow" && /^t3-code-[a-f0-9]{16}_\*$/.test(r.action));
+  if (rules.length > 1) throw new Error("Ambiguous T3 thread permissions.");
+  const [rule] = rules;
+  if (!rule) return;
+  const index = path.join(getSwarmRoot(), "threads.json");
+  if (!fs.existsSync(index)) return;
+  return Object.keys(JSON.parse(fs.readFileSync(index, "utf8"))).find(id =>
+    id.startsWith("thread:delegated-task:") && crypto.createHash("sha256").update(id).digest("hex").slice(0, 16) === rule.action.slice(8, 24));
+}
+
 export function findMemberByThreadId(threadId) {
   if (!threadId) return null;
   const idxPath = path.join(getSwarmRoot(), "threads.json");
@@ -580,7 +592,7 @@ export function trackMarker(text) {
   return /^\s*(?:@#?[a-z0-9][a-z0-9_-]*[\s,:]*)*\[(done|blocked|reopen(?:ed)?)\]/i.exec(text)?.[1].toLowerCase();
 }
 
-function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "message", control = null, reviewHead }) {
+function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "message", control = null, reviewHead, workerPost = false }) {
   const author = String(from || "").toLowerCase();
   const chan = String(channel || MAIN).toLowerCase().replace(/^#/, "") || MAIN;
   if (!author) throw new Error("author is required");
@@ -589,6 +601,13 @@ function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "mess
   const names = Object.keys(state.roster);
   const body = String(text ?? "");
   const seq = state.nextSeq;
+  if (workerPost) {
+    const member = state.roster[author];
+    if (state.status !== "running" || member?.state !== "working") throw new Error("Worker is not active.");
+    if (trackMarker(body) || (member.role === "verifier" && verifierVerdict(body))) {
+      throw new Error("Use post_message for progress and handoffs. Return final reports and verdicts as your final reply.");
+    }
+  }
   if (reviewHead !== undefined && state.roster[author]?.role === "verifier" && verifierVerdict(body) === "PASS") {
     const workers = Object.values(state.roster).filter(m => m.role === "worker" && m.state !== "killed");
     if (!workers.length || workers.some(m => m.trackStatus !== "done" || m.lastPostSeq >= reviewHead)) {
@@ -620,6 +639,7 @@ function appendPostLocked(dir, state, { from, text, channel = MAIN, kind = "mess
     channel_mentions: chanMentions,
     all,
     ...(control ? { control } : {}),
+    ...(workerPost && { workerPost: true }),
   };
   fs.appendFileSync(path.join(dir, "board.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
   state.nextSeq = seq + 1;

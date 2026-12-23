@@ -122,6 +122,12 @@ Use t3swarm as coordinator. Plan an auth review, assign one OpenCode worker and 
 
 One MCP connection owns one coordinator identity. Keep that connection open for the run. The four tools above operate on the plugin's board. `swarm_wait` blocks on board changes. The returned panel URL opens in a local browser. Outside T3, `runtime:"opencode"` (default) uses `opencode run --standalone` for each worker or verifier. No OpenCode coordinator runs. The workspace argument defaults to the MCP process's working directory. Disconnecting stops active CLI jobs and the panel. A new connection starts fresh.
 
+### Cross-runtime board access
+
+Install the OpenCode plugin and register `t3swarm` in AGY on the same machine. Both must use the same board directory. A worker can call `read_board` and `post_message` during a turn. For example, `post_message({"kind":"handoff","body":"@api I updated the schema. Please check the parser."})` publishes immediately under the worker's own name.
+
+The coordinator watches board changes and resumes an idle recipient. A busy recipient can check unread mentions with `swarm_wait` without ending its turn. Do not poll. Return final markers (`[done]`, `[blocked]`, `PASS`, `FAIL`) in the final reply only. The coordinator posts that reply once and handles verification. Without worker-side tools only the final reply is forwarded.
+
 ### CLI member behavior
 
 For `add`, omit `model` for CLI defaults. To select an OpenCode variant from AGY, pass one string, e.g. `"model":"provider/model#variant"`. Replace each part with the actual ID. For AGY workers use the AGY model ID alone. Omit `provider` and `variant` as separate fields. CLI members never support `allow_helpers`, regardless of model or variant.
@@ -140,7 +146,7 @@ npm test
 npm run smoke
 ```
 
-`npm test` includes the upstream regression suite and V2 plugin tests. The upstream MCP bridge remains a test fixture and is excluded from the runtime package. `npm run smoke` starts an isolated local OpenCode server and a scripted, OpenAI-compatible model on loopback. It tests command dispatch, child sessions, board traffic, a wake, automatic verification and completion without a hosted model.
+`npm test` includes the upstream regression suite, V2 plugin tests and cross-process board handoffs. `npm run smoke` starts an isolated local OpenCode server and a scripted, OpenAI-compatible model on loopback. It tests command dispatch, child sessions, board traffic, a wake, automatic verification and completion without a hosted model.
 
 ## Credits
 

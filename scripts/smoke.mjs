@@ -1,5 +1,7 @@
 // Exercise the installed OpenCode server and its tool schemas without a hosted model.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createSwarm, addMember, readBoardEntries } from "../extension/store.js";
 import { DatabaseSync } from "node:sqlite";
 import { WebSocketServer } from "ws";
 import { spawn } from "node:child_process";
@@ -28,7 +30,9 @@ const model = http.createServer(async (request, response) => {
   const calls = [];
   const delivery = received("Test final delivery.");
   const standalone = received("Shared checkout. Assigned paths:");
-  if (received("Native T3 transport check.")) {
+  if (received("Cross board tool check.")) {
+    calls.push(["read_board", {}], ["post_message", { body: "Direct worker progress", kind: "status" }], ["swarm_wait", {}]);
+  } else if (received("Native T3 transport check.")) {
     calls.push(["swarm", { action: "title", title: "T3 fixture", panel: false }],
       ["swarm", { action: "add", name: "dev", brief: "Inspect offline" }], ["swarm_wait", {}]);
     if (!results.some(r => r.content.includes("PASS @coordinator"))) calls.push(["swarm_wait", {}]);
@@ -291,6 +295,26 @@ try {
   assert.equal(result.roster.dev.threadId, "thread:delegated-task:dev");
   assert.equal(result.roster.verifier.taskId, "node:delegated-task:review");
   assert.ok(reports.some(r => r.includes("PASS @coordinator checked")));
+  const priorRoot = process.env.T3_SWARM_ROOT;
+  process.env.T3_SWARM_ROOT = board;
+  try {
+    const shared = createSwarm({ title: "Cross board", coordinatorThreadId: "agy:fixture" });
+    const threadId = "thread:delegated-task:cross-check";
+    addMember(shared.swarmId, { name: "cross-worker", threadId });
+    const hash = createHash("sha256").update(threadId).digest("hex").slice(0, 16);
+    const child = await api("session", { title: "Cross board", model: { providerID: "fixture", id: "fixture" },
+      permissions: [{ action: `t3-code-${hash}_*`, resource: "*", effect: "allow" }] });
+    await api(`session/${child.id}/command`, { name: "swarm", text: "Cross board tool check." });
+    await until(() => reports.some(r => r.includes('"status": "no_new_messages"')));
+    assert.ok(reports.some(r => r.includes('"viewer": "cross-worker"')));
+    const posts = readBoardEntries(shared.swarmId);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].agent, "cross-worker");
+    assert.equal(posts[0].text, "Direct worker progress");
+  } finally {
+    if (priorRoot === undefined) delete process.env.T3_SWARM_ROOT;
+    else process.env.T3_SWARM_ROOT = priorRoot;
+  }
   const mcp = spawn(process.execPath, [path.resolve(import.meta.dirname, "agy-mcp.mjs")], offline);
   try {
     const lines = createInterface({ input: mcp.stdout })[Symbol.asyncIterator]();

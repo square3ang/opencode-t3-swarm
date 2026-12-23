@@ -6,7 +6,10 @@ import { createT3Bridge } from './t3-bridge.js';
 import { openCodeSessions } from './opencode.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createT3SwarmExtension } from './index.js';
-import { getSwarm } from './store.js';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { getSwarm, readBoardEntries } from './store.js';
 
 // Both hosts use the same native MCP contract; no T3 database or service is needed.
 for (const remote of [false, true]) test(`${remote ? 'AGY' : 'OpenCode'} delegates visible T3 children, resumes, verifies and cancels`, async t => {
@@ -78,10 +81,36 @@ for (const remote of [false, true]) test(`${remote ? 'AGY' : 'OpenCode'} delegat
   assert.equal(calls()[3].id,calls()[1].id);
   assert.ok((await call('swarm',{action:'status'})).ready_to_complete);
   await call('swarm',{action:'add',name:'extra',brief:'hang'});
+  const child = spawn(process.execPath, ['scripts/agy-mcp.mjs'], {
+    env: { ...process.env, T3CODE_THREAD_ID: state().extra.threadId, T3_SWARM_CLI_THREAD: '' },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  t.after(() => child.kill());
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function board(name, args = {}) {
+    child.stdin.write(JSON.stringify({ jsonrpc:'2.0', id:1, method:'tools/call', params:{name, arguments:args} })+'\n');
+    const {result} = JSON.parse((await lines.next()).value);
+    return JSON.parse(result.content[0].text);
+  }
+  assert.equal((await board('read_board')).viewer, 'extra');
+  assert.equal((await board('swarm', {action:'complete'})).ok, false);
+  assert.equal((await board('post_message', {body:'[done] premature'})).ok, false);
+  assert.equal((await board('swarm_wait')).status, 'no_new_messages');
+  assert.equal(state().extra.state, 'working');
+  const sent = await board('post_message', {body:'@dev check boundary',kind:'handoff'});
+  assert.equal(sent.ok,true);
+  assert.equal(readBoardEntries(id).find(p=>p.seq===sent.seq).agent,'extra');
+  for(let i=0;i<100 && calls().length<6;i++) await delay(10);
+  assert.equal(calls()[5].id,state().dev.threadId);
+  assert.match(calls()[5].p.message,/check boundary/);
+  const closed=once(child,'close');
+  child.stdin.end();
+  await closed;
+  assert.equal(state().extra.state,'working');
   await call('swarm',{action:'kill',name:'extra'});
   assert.equal(calls().at(-1).type,'task_cancel');
   assert.equal(seen.filter(x=>x.type==='orchestrator_capabilities').length,1);
-  assert.equal(calls().at(-1).id,calls().at(-2).id);
+  assert.equal(calls().at(-1).id,state().extra.threadId);
   await call('swarm',{action:'complete'});
 });
 

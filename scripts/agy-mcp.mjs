@@ -4,9 +4,18 @@ import fs from "node:fs";
 import { createInterface } from "node:readline";
 import { createT3Bridge } from "../extension/t3-bridge.js";
 import { createT3SwarmExtension } from "../extension/index.js";
+import { findMemberByThreadId } from "../extension/store.js";
 
-// AGY may inherit the coordinator's MCP configuration in headless worker sessions.
-if (process.env.T3_SWARM_CLI_THREAD) process.exit(0);
+const child = process.env.T3_SWARM_CLI_THREAD || process.env.T3CODE_THREAD_ID;
+// A T3 child can connect before delegate_task returns to its coordinator.
+let worker = child?.startsWith("cli:");
+function isWorker() {
+  if (!worker && child?.startsWith("thread:delegated-task:")) {
+    const match = findMemberByThreadId(child);
+    worker = Boolean(match && match.member.role !== "coordinator");
+  }
+  return worker;
+}
 
 const directory = fs.realpathSync(process.argv[2] || process.cwd());
 if (!fs.statSync(directory).isDirectory()) throw new Error("Expected a workspace directory.");
@@ -72,11 +81,11 @@ async function handle(line) {
     protocolVersion: ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].includes(params?.protocolVersion)
       ? params.protocolVersion : "2025-06-18",
     capabilities: { tools: {} }, serverInfo: { name: "opencode-t3-swarm", version: "2.3.0" },
-    instructions: `You are the sole coordinator in ${directory}. Use swarm title and plan, then add shared workers (default opencode; runtime agy optional). ${modelGuide} Never pass provider, variant or allow_helpers. CLI members cannot spawn helpers with any model. Use swarm_wait, never poll. Read reports, resolve blockers and complete after verified PASS. Use kill or complete to cancel.`,
+    instructions: isWorker() ? "Use read_board, post_message and swarm_wait for progress and @peer handoffs. Return final reports only in your final reply." : `You are the sole coordinator in ${directory}. Use swarm title and plan, then add shared workers (default opencode; runtime agy optional). ${modelGuide} Never pass provider, variant or allow_helpers. CLI members cannot spawn helpers with any model. Use swarm_wait, never poll. Read reports, resolve blockers and complete after verified PASS. Use kill or complete to cancel.`,
   } });
   if (method === "ping") return reply(id, { result: {} });
   if (method === "tools/list") return reply(id, { result: {
-    tools: Array.from(tools.values(), tool =>
+    tools: [...tools.values()].filter(tool => tool.name !== "swarm" || !isWorker()).map(tool =>
       ({ name: tool.name, description: tool.description, inputSchema: toolSchema(tool) })),
   } });
   if (method !== "tools/call") return reply(id, { error: { code: -32601, message: "Method not found" } });
@@ -88,7 +97,8 @@ async function handle(line) {
   const controller = new AbortController();
   pending.set(id, controller);
   try {
-    const result = await tool.execute(id, input, controller.signal, undefined, { sessionID });
+    const result = await tool.execute(id, input, controller.signal, undefined,
+      isWorker() ? { sessionID: child, workerPost: true } : { sessionID });
     reply(id, { result: { content: result.content, isError: Boolean(result.isError) } });
   } catch (error) {
     reply(id, { error: { code: -32603, message: error.message } });
