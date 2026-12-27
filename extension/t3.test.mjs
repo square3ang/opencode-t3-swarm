@@ -22,11 +22,21 @@ for (const remote of [false, true]) test(`${remote ? 'AGY' : 'OpenCode'} delegat
   });
   process.env.T3_SWARM_ROOT = path.join(root, 'boards');
   const tools = {}, hooks = {}, seen = [], tasks = new Map();
+  let stillRunning = false;
   const calls = () => seen.filter(x => ['delegate_task', 't3_thread_send', 'task_cancel'].includes(x.type));
   const invoke = async (type, p, { signal } = {}) => {
     const id = p.threadId ?? tasks.get(p.taskId) ?? `thread:delegated-task:${p.clientRequestId}`;
     seen.push({ type, id, p });
     if (type === 'orchestrator_capabilities') return { parentThreadId: 'parent' };
+    if (type === 't3_thread_send' && p.mode === 'auto' && p.message.includes('deny-wake') && !p.message.includes('retry-wake')) {
+      throw new Error('wake denied');
+    }
+    if (type === 't3_thread_send' && (p.mode === 'steer' || (p.mode === 'auto' && stillRunning))) {
+      const runId = [...tasks].findLast(([, thread]) => thread === id)[0];
+      if (p.message.includes('reject-this')) return { threadId: id, runId: 'stale', delivery: 'steered' };
+      if (p.message.includes('already-queued')) return { threadId: id, runId: 'next', delivery: 'queued' };
+      return { threadId: id, runId, delivery: 'steered' };
+    }
     if (type === 'delegate_task' || type === 't3_thread_send') {
       const taskId = `node:delegated-task:${p.clientRequestId}`;
       tasks.set(taskId, id);
@@ -75,10 +85,24 @@ for (const remote of [false, true]) test(`${remote ? 'AGY' : 'OpenCode'} delegat
   assert.equal(calls()[0].type,'delegate_task');
   if(remote) assert.equal(calls()[0].p.target.options.variant,'high');
   else assert.equal(calls()[0].p.target.driverKind,'antigravity');
-  await call('post_message',{body:'@dev again'});
-  await wait(4);
+  const before = state().dev;
+  const denied = await call('post_message',{body:'@dev deny-wake'});
+  assert.equal(denied.wakes[0].status, 'wake_failed');
+  assert.equal(state().dev.state, 'waiting');
+  assert.equal(state().dev.lastReadSeq, before.lastReadSeq);
+  await call('post_message',{body:'@dev retry-wake'});
+  await wait(5);
   assert.equal(calls()[2].id,calls()[0].id);
-  assert.equal(calls()[3].id,calls()[1].id);
+  assert.equal(calls()[2].p.mode, 'auto');
+  assert.equal(calls()[4].id,calls()[1].id);
+  const resumedTask = state().dev.taskId;
+  assert.notEqual(resumedTask, before.taskId);
+  stillRunning = true;
+  await call('post_message',{body:'@dev still running'});
+  await wait(7);
+  stillRunning = false;
+  assert.equal(state().dev.taskId, resumedTask);
+  assert.equal(state().dev.lastError, '');
   assert.ok((await call('swarm',{action:'status'})).ready_to_complete);
   await call('swarm',{action:'add',name:'extra',brief:'hang'});
   const child = spawn(process.execPath, ['scripts/agy-mcp.mjs'], {
@@ -97,20 +121,51 @@ for (const remote of [false, true]) test(`${remote ? 'AGY' : 'OpenCode'} delegat
   assert.equal((await board('post_message', {body:'[done] premature'})).ok, false);
   assert.equal((await board('swarm_wait')).status, 'no_new_messages');
   assert.equal(state().extra.state, 'working');
+  const taskId = state().extra.taskId;
+  const first = await call('post_message', { body: '@extra first change' });
+  assert.equal(first.wakes[0].status, 'steer_pending');
+  await call('post_message', { body: 'unrelated noise' });
+  const second = await call('post_message', { body: '@extra second change' });
+  await delay(300);
+  const steers = () => calls().filter(c => c.p.mode === 'steer');
+  assert.equal(steers().length, 1);
+  assert.match(steers()[0].p.message, /first change[\s\S]*second change/);
+  assert.doesNotMatch(steers()[0].p.message, /unrelated noise/);
+  assert.equal(state().extra.lastWakeSeq, second.seq);
+  assert.equal(state().extra.taskId, taskId);
+  assert.equal((await board('swarm_wait')).status, 'no_new_messages');
+  const rejected = await call('post_message', { body: '@extra reject-this' });
+  await delay(300);
+  assert.equal(steers().length, 2);
+  assert.equal(state().extra.lastWakeSeq, second.seq);
+  assert.deepEqual((await board('swarm_wait')).posts.map(p => p.seq), [rejected.seq]);
+  const queued = await call('post_message', { body: '@extra already-queued' });
+  await delay(300);
+  assert.equal(state().extra.lastWakeSeq, queued.seq);
+  assert.equal((await board('swarm_wait')).status, 'no_new_messages');
+  await call('post_message', { body: '@extra follow up' });
+  await delay(300);
+  assert.match(steers().at(-1).p.message, /follow up/);
+  assert.doesNotMatch(steers().at(-1).p.message, /already-queued/);
+  assert.equal(state().extra.state, 'working');
   const sent = await board('post_message', {body:'@dev check boundary',kind:'handoff'});
   assert.equal(sent.ok,true);
   assert.equal(readBoardEntries(id).find(p=>p.seq===sent.seq).agent,'extra');
-  for(let i=0;i<100 && calls().length<6;i++) await delay(10);
-  assert.equal(calls()[5].id,state().dev.threadId);
-  assert.match(calls()[5].p.message,/check boundary/);
+  const resume = () => calls().find(c => c.p.mode === 'auto' && c.p.message.includes('check boundary'));
+  for(let i=0;i<100 && !resume();i++) await delay(10);
+  assert.equal(resume().id,state().dev.threadId);
   const closed=once(child,'close');
   child.stdin.end();
   await closed;
   assert.equal(state().extra.state,'working');
+  await call('post_message', { body: '@extra pending when killed' });
   await call('swarm',{action:'kill',name:'extra'});
-  assert.equal(calls().at(-1).type,'task_cancel');
+  await delay(200);
+  assert.equal(steers().length, 4);
+  const extraCalls = calls().filter(c => c.id === state().extra.threadId);
+  assert.equal(extraCalls.at(-1).type,'task_cancel');
+  assert.equal(extraCalls.at(-1).p.taskId,taskId);
   assert.equal(seen.filter(x=>x.type==='orchestrator_capabilities').length,1);
-  assert.equal(calls().at(-1).id,state().extra.threadId);
   await call('swarm',{action:'complete'});
 });
 

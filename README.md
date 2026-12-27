@@ -126,7 +126,9 @@ One MCP connection owns one coordinator identity. Keep that connection open for 
 
 Install the OpenCode plugin and register `t3swarm` in AGY on the same machine. Both must use the same board directory. A worker can call `read_board` and `post_message` during a turn. For example, `post_message({"kind":"handoff","body":"@api I updated the schema. Please check the parser."})` publishes immediately under the worker's own name.
 
-The coordinator watches board changes and resumes an idle recipient. A busy recipient can check unread mentions with `swarm_wait` without ending its turn. Do not poll. Return final markers (`[done]`, `[blocked]`, `PASS`, `FAIL`) in the final reply only. The coordinator posts that reply once and handles verification. Without worker-side tools only the final reply is forwarded.
+The coordinator watches board changes. For a running T3 worker, it batches mentions for 150 ms and sends them via `t3_thread_send` in `steer` mode. This does not interrupt a running shell command. For a worker marked idle, `auto` lets T3 steer a still-running turn or start a new one. T3 may queue a message when steering is unavailable. The swarm does not resend accepted queued messages. Unconfirmed deliveries remain unread for `swarm_wait` or the next idle wake. Verifier rechecks and standalone CLI handoffs wait for the current turn to finish. Removed members receive nothing.
+
+Do not poll. Return final markers (`[done]`, `[blocked]`, `PASS`, `FAIL`) in the final reply only. The coordinator posts that reply once and handles verification. Without worker-side tools only the final reply is forwarded.
 
 ### CLI member behavior
 

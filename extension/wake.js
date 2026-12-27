@@ -65,13 +65,18 @@ export function createWakeController({ t3Bridge, bridge = t3Bridge, onCoordinato
       return { name: member.name, status: "skipped", reason: "killed" };
     }
 
-    if (member.state === "working" || member.pendingQuestions?.length) {
-      return { name: member.name, status: "busy", threadId: member.threadId };
-    }
-
     const effectiveWakeSeq = Math.max(Number(member.lastReadSeq) || 0, Number(member.lastWakeSeq) || 0);
     if (triggerPost && effectiveWakeSeq >= triggerPost.seq) {
       return { name: member.name, status: "already_delivered", seq: effectiveWakeSeq };
+    }
+
+    if (member.state === "working" || member.pendingQuestions?.length) {
+      if (member.role === "worker" && !member.pendingQuestions?.length && triggerPost &&
+          member.threadId?.startsWith("thread:delegated-task:") &&
+          bridge.steerMember?.(member.threadId)) {
+        return { name: member.name, status: "steer_pending", threadId: member.threadId };
+      }
+      return { name: member.name, status: "busy", threadId: member.threadId };
     }
 
     const isLocalCoordinator =
